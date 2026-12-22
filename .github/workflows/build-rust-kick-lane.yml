@@ -1,0 +1,133 @@
+# Build the Rust kick-lane package for macOS arm64.
+#
+# Model route B: the repo carries only the fine-tune delta (base64);
+# CI downloads the upstream ADTOF base weights (CC BY-NC-SA 4.0),
+# verifies SHA256s, reconstructs step400 and exports ONNX.
+# ONNX Runtime dylib comes from the PyPI wheel (the microsoft/onnxruntime
+# GitHub release route is unavailable); ort 2.0.0-rc.15 targets ORT 1.31+.
+name: build-rust-kick-lane
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "rust/**"
+      - "backend/scripts/build_adtof_onnx.py"
+      - ".github/workflows/build-rust-kick-lane.yml"
+jobs:
+  build-macos-arm64:
+    runs-on: macos-14
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decode embedded assets and verify SHA256
+        run: |
+          set -euo pipefail
+          cd rust/drum-transcribe
+          base64 -d assets/filterbank.f32.bin.b64 > assets/filterbank.f32.bin
+          echo "9cb9ad4e1aca94be8b901eb84a983d01d7533e4bc5aab1062910441eecb48703  assets/filterbank.f32.bin" | shasum -a 256 -c -
+          base64 -d assets/adtof_step400_delta.pth.b64 > /tmp/adtof_step400_delta.pth
+          echo "f4325dbd2ca6c0a109c1452b988e504ce4e94f26e78cdbffb17535870c2ddbcf  /tmp/adtof_step400_delta.pth" | shasum -a 256 -c -
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build drum-transcribe (release, aarch64-apple-darwin)
+        working-directory: rust/drum-transcribe
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin
+          ls -la target/aarch64-apple-darwin/release/drum-transcribe
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python build deps
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install torch onnx numpy "onnxruntime==1.32.0"
+
+      - name: Build adtof_step400.onnx (route B)
+        run: |
+          set -euo pipefail
+          python backend/scripts/build_adtof_onnx.py \
+            --delta /tmp/adtof_step400_delta.pth \
+            --out /tmp/adtof_step400.onnx \
+            --base-cache /tmp/adtof_base_weights.pth
+
+      - name: Assemble dist package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp rust/drum-transcribe/target/aarch64-apple-darwin/release/drum-transcribe dist/
+          DYLIB=$(python -c "import onnxruntime, pathlib; print(next((pathlib.Path(onnxruntime.__file__).parent/'capi').glob('libonnxruntime.*.dylib')))")
+          echo "ONNX Runtime dylib: $DYLIB"
+          cp "$DYLIB" dist/libonnxruntime.dylib
+          cp /tmp/adtof_step400.onnx dist/
+          cp rust/drum-transcribe/README.md dist/
+          cp rust/drum-transcribe/THIRD_PARTY_NOTICES.md dist/
+          ls -la dist/
+
+      - name: Generate synthetic kick train
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import struct, math, random
+          sr=44100; n=int(sr*4.0); random.seed(7)
+          buf=[0.0]*n
+          for t0 in [0.5,1.0,1.5,2.0,2.5,3.0,3.5]:
+              s=int(t0*sr)
+              for i in range(int(0.25*sr)):
+                  t=i/sr; f=150*math.exp(-t*30)+50
+                  v=math.sin(2*math.pi*f*t)*math.exp(-t*18)*0.9
+                  if i<200: v+=random.uniform(-0.3,0.3)*(1-i/200)
+                  buf[s+i]+=v
+          frames=b''.join(struct.pack('<h', max(-32767,min(32767,int(x*30000)))) for x in buf)
+          hdr=b'RIFF'+struct.pack('<I',36+len(frames))+b'WAVEfmt '+struct.pack('<IHHIIHH',16,1,1,sr,sr*2,2,16)+b'data'+struct.pack('<I',len(frames))
+          open('synth_kicks.wav','wb').write(hdr+frames)
+          print("synth_kicks.wav written")
+          PY
+
+      - name: "Smoke 1: inference kick frames exact"
+        run: |
+          set -euo pipefail
+          ./dist/drum-transcribe synth_kicks.wav --model dist/adtof_step400.onnx \
+            --out-onsets onsets.json --out-midi out.mid
+          python3 - <<'PY'
+          import json, sys
+          d = json.load(open('onsets.json'))
+          got = d['kick']['frames']; exp = [50,100,150,200,250,300,350]
+          print('kick frames:', got, 'expected:', exp)
+          sys.exit(0 if got == exp else 1)
+          PY
+
+      - name: "Smoke 2: kick-lane kept count"
+        run: |
+          set -euo pipefail
+          ./dist/drum-transcribe kick-lane --mix synth_kicks.wav \
+            --stem synth_kicks.wav --model dist/adtof_step400.onnx \
+            --out kick_lane.json
+          python3 - <<'PY'
+          import json, sys
+          d = json.load(open('kick_lane.json'))
+          print('status:', d['status'], 'K:', d['K'],
+                'kept:', len(d['kept']), 'suppressed:', len(d['suppressed']))
+          sys.exit(0 if len(d['kept']) == 7 and len(d['suppressed']) == 0 else 1)
+          PY
+
+      - name: Package tarball and print SHA256
+        run: |
+          set -euo pipefail
+          tar czf drum-transcribe-macos-arm64.tar.gz -C dist .
+          shasum -a 256 drum-transcribe-macos-arm64.tar.gz
+          ls -la drum-transcribe-macos-arm64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drum-transcribe-macos-arm64
+          path: drum-transcribe-macos-arm64.tar.gz
