@@ -15,7 +15,7 @@ on:
       - ".github/workflows/build-rust-kick-lane.yml"
 jobs:
   build-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     defaults:
       run:
         shell: bash
