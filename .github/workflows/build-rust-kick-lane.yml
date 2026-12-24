@@ -26,9 +26,9 @@ jobs:
         run: |
           set -euo pipefail
           cd rust/drum-transcribe
-          base64 -d assets/filterbank.f32.bin.b64 > assets/filterbank.f32.bin
+          base64 -d < assets/filterbank.f32.bin.b64 > assets/filterbank.f32.bin
           echo "9cb9ad4e1aca94be8b901eb84a983d01d7533e4bc5aab1062910441eecb48703  assets/filterbank.f32.bin" | shasum -a 256 -c -
-          base64 -d assets/adtof_step400_delta.pth.b64 > /tmp/adtof_step400_delta.pth
+          base64 -d < assets/adtof_step400_delta.pth.b64 > /tmp/adtof_step400_delta.pth
           echo "f4325dbd2ca6c0a109c1452b988e504ce4e94f26e78cdbffb17535870c2ddbcf  /tmp/adtof_step400_delta.pth" | shasum -a 256 -c -
 
       - uses: dtolnay/rust-toolchain@stable
