@@ -186,15 +186,16 @@ def _verovio_options(measure_count: int, measures_per_system: int) -> dict:
         # eleven 4-bar systems per portrait page. Vertical justification
         # spreads sparse systems over the full page and creates large empty
         # regions, so leave system placement natural.
-        "scale": 100,
-        "unit": 9,
+        "scale": 90,
+        "unit": 8,
+        "spacingSystem": 9,
         "justifyVertically": False,
         "header": "none",
         "footer": "none",
-        "pageMarginTop": 170,
+        "pageMarginTop": 230,
         "pageMarginBottom": 80,
-        "pageMarginLeft": 60,
-        "pageMarginRight": 60,
+        "pageMarginLeft": 140,
+        "pageMarginRight": 140,
         "breaks": "line" if measure_count > measures_per_system else "auto",
     }
     if measure_count <= measures_per_system:
@@ -236,7 +237,7 @@ def _prepare_print_score(
             continue
         per_minute = metronome.findtext("per-minute", "120")
         direction_type.remove(metronome)
-        ET.SubElement(direction_type, "words").text = f"\u2669 = {_format_tempo_text(per_minute)}"
+        ET.SubElement(direction_type, "words", {"font-weight": "bold", "font-size": "14"}).text = f"\u2669 = {_format_tempo_text(per_minute)}"
     return score_root
 
 
@@ -256,8 +257,8 @@ def _overlay_page(title: str, page_number: int, page_count: int):
     buffer = BytesIO()
     pdf = canvas.Canvas(buffer, pagesize=A4)
     if page_number == 1 and title:
-        pdf.setFont("Times-Roman", 20)
-        pdf.drawCentredString(PAGE_W / 2, PAGE_H - 52, title[:90])
+        pdf.setFont("Times-Roman", 24)
+        pdf.drawCentredString(PAGE_W / 2, PAGE_H - 58, title[:90])
     elif page_count > 1:
         pdf.setFont("Times-Roman", 11)
         pdf.drawString(42, PAGE_H - 40, str(page_number))
