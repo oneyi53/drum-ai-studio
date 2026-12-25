@@ -1,8 +1,8 @@
 # Build DrumAI Studio for macOS arm64 as TWO packages (unsigned test):
-#   1. DrumAI-Studio-mac-arm64.zip - small .app (frontend + frozen
+#   1. DrumAI-Studio-mac-arm64-v<app>.zip - small .app (frontend + frozen
 #      backend WITHOUT the ML engine; UI/projects/PDF work alone,
 #      /api/health reports transcription_engine=not_installed)
-#   2. drumai-engine-macos-arm64.zip - engine pack: relocatable
+#   2. drumai-engine-macos-arm64-v<engine>.zip - engine pack: relocatable
 #      python-build-standalone Python (via uv) + torch/demucs/
 #      drumscript/librosa + backend code + Rust kick-lane binary/model.
 # Unzip drumai-engine/ beside the .app (or into
@@ -11,6 +11,7 @@
 # A plain venv zip would break (absolute paths in shebangs/pyvenv.cfg);
 # python-build-standalone is relocatable, hence uv-managed Python.
 # Rust/ONNX steps mirror build-rust-kick-lane.yml (route B model).
+# Versions: packaging/version.json single source; see packaging/VERSIONING.md.
 name: build-mac-app
 on:
   push:
@@ -27,6 +28,21 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+
+      - name: Read versions (packaging/version.json is the single source)
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os
+          v = json.load(open("packaging/version.json"))
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"APP_VERSION={v['app_version']}\n")
+              f.write(f"ENGINE_VERSION={v['engine_version']}\n")
+              f.write(f"MIN_ENGINE={v['min_engine']}\n")
+              f.write(f"MAX_ENGINE={v['max_engine']}\n")
+          print(f"app v{v['app_version']}, engine v{v['engine_version']}, "
+                f"compatible engine {v['min_engine']} - {v['max_engine']}")
+          PYEOF
 
       - uses: actions/setup-node@v4
         with:
@@ -127,6 +143,9 @@ jobs:
             "$APP/Contents/Resources/backend" \
             "$APP/Contents/Resources/frontend"
           cp packaging/Info.plist "$APP/Contents/Info.plist"
+          cp packaging/version.json "$APP/Contents/Resources/version.json"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$APP/Contents/Info.plist"
           cp packaging/launcher.sh "$APP/Contents/MacOS/launcher"
           chmod +x "$APP/Contents/MacOS/launcher"
           cp -R packaging-dist/drumai-backend/. "$APP/Contents/Resources/backend/"
@@ -158,6 +177,8 @@ jobs:
           cp /tmp/adtof_step400.onnx drumai-engine/models/
           cp /tmp/adtof_step400_delta.pth drumai-engine/models/
           cp THIRD_PARTY_NOTICES.md drumai-engine/
+          printf '{"engine_version": "%s"}\n' "$ENGINE_VERSION" > drumai-engine/engine-version.json
+          cat drumai-engine/engine-version.json
           chmod +x drumai-engine/bin/drum-transcribe
           # Prune build-time-only weight: torch headers/tests, caches.
           SP=$(echo drumai-engine/python/lib/python3.12/site-packages)
@@ -185,6 +206,8 @@ jobs:
           test -n "$ok"
           cat /tmp/health1.json; echo
           grep -q '"transcription_engine":"not_installed"' /tmp/health1.json
+          grep -q "DrumAI Studio app v$APP_VERSION" /tmp/app-smoke1.log
+          grep -q "no-engine mode" /tmp/app-smoke1.log
           curl -sf http://127.0.0.1:8000/ | grep -qi "<div id=\"root\"\|<script"
           kill $APP_PID; wait $APP_PID 2>/dev/null || true
           mv /tmp/drumai-engine-held drumai-engine
@@ -205,24 +228,32 @@ jobs:
           test -n "$ok"
           cat /tmp/health2.json; echo
           grep -q '"transcription_engine":"available"' /tmp/health2.json
+          grep -q "Using engine pack v$ENGINE_VERSION" /tmp/app-smoke2.log
           curl -sf http://127.0.0.1:8000/ | grep -qi "<div id=\"root\"\|<script"
           kill $APP_PID; wait $APP_PID 2>/dev/null || true
           echo "smoke2 OK"
 
-      - name: Zip both packages and print SHA256
+      - name: Zip both packages (versioned names) and write SHA256SUMS
         run: |
           set -euo pipefail
-          ditto -c -k --keepParent "DrumAI Studio.app" DrumAI-Studio-mac-arm64.zip
-          ditto -c -k --keepParent drumai-engine drumai-engine-macos-arm64.zip
-          shasum -a 256 DrumAI-Studio-mac-arm64.zip drumai-engine-macos-arm64.zip
-          ls -la DrumAI-Studio-mac-arm64.zip drumai-engine-macos-arm64.zip
+          echo "packaging app v$APP_VERSION + engine v$ENGINE_VERSION"
+          APP_ZIP="DrumAI-Studio-mac-arm64-v$APP_VERSION.zip"
+          ENGINE_ZIP="drumai-engine-macos-arm64-v$ENGINE_VERSION.zip"
+          ditto -c -k --keepParent "DrumAI Studio.app" "$APP_ZIP"
+          ditto -c -k --keepParent drumai-engine "$ENGINE_ZIP"
+          shasum -a 256 "$APP_ZIP" "$ENGINE_ZIP" | tee SHA256SUMS.txt
+          ls -la "$APP_ZIP" "$ENGINE_ZIP" SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
         with:
-          name: DrumAI-Studio-mac-arm64
-          path: DrumAI-Studio-mac-arm64.zip
+          name: DrumAI-Studio-mac-arm64-v${{ env.APP_VERSION }}
+          path: |
+            DrumAI-Studio-mac-arm64-v${{ env.APP_VERSION }}.zip
+            SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
         with:
-          name: drumai-engine-macos-arm64
-          path: drumai-engine-macos-arm64.zip
+          name: drumai-engine-macos-arm64-v${{ env.ENGINE_VERSION }}
+          path: |
+            drumai-engine-macos-arm64-v${{ env.ENGINE_VERSION }}.zip
+            SHA256SUMS.txt
