@@ -40,6 +40,9 @@ class DrumEvent(BaseModel):
     confidence: float | None = Field(default=None, ge=0, le=1)
     source: Literal["model", "manual", "imported"] = "model"
     manually_corrected: bool = False
+    # Render-verifier ranking score for kick events (0..2); None when the
+    # verifier did not score this event.
+    verifier_score: float | None = None
 
     @field_validator("time_seconds")
     @classmethod
@@ -67,6 +70,11 @@ class DrumPerformance(BaseModel):
     duration_seconds: float = Field(gt=0)
     events: list[DrumEvent] = Field(default_factory=list)
     tempo_map: list[TempoChange] = Field(default_factory=list)
+    # Kick events the render verifier suppressed: kept out of the score
+    # and exports but retained so the user can restore them.
+    suppressed_events: list[DrumEvent] = Field(default_factory=list)
+    # Outcome of the kick verifier lane ("applied: ..." / "fallback: ...").
+    verifier_status: str = "not_run"
 
     @field_validator("duration_seconds")
     @classmethod
@@ -75,7 +83,7 @@ class DrumPerformance(BaseModel):
             raise ValueError("duration_seconds must be finite")
         return value
 
-    @field_validator("events")
+    @field_validator("events", "suppressed_events")
     @classmethod
     def events_within_duration(cls, events: list[DrumEvent], info):
         duration = info.data.get("duration_seconds")
