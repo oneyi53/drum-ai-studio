@@ -501,6 +501,20 @@ def _beam_voice_stream(
             _insert_beams(record["element"], beams)
 
 
+def _beam_boundaries(numerator: int, denominator: int, divisions: int) -> list[int]:
+    """Beam-group boundaries: one beat per beam in simple meters.
+
+    Standard drum-score beaming groups four 16ths (or two eighths) under
+    one beam per quarter beat in 4/4, not eight across a half measure.
+    Compound and asymmetric meters keep their pulse groups. Rest
+    decomposition keeps the coarser _beat_group_boundaries.
+    """
+    if denominator == 4:
+        bar_length = numerator * divisions
+        return list(range(0, bar_length + 1, divisions))
+    return _beat_group_boundaries(numerator, denominator, divisions)
+
+
 def _apply_beams(part: ET.Element) -> None:
     """Add <beam> elements to every measure in a built <part>.
 
@@ -516,7 +530,7 @@ def _apply_beams(part: ET.Element) -> None:
         )
         effective_divisions = int(result["divisions"])
         effective_time = result["time_signature"]
-        boundaries = _beat_group_boundaries(*effective_time, effective_divisions)
+        boundaries = _beam_boundaries(*effective_time, effective_divisions)
         for stream in result["voice_events"].values():
             _beam_voice_stream(stream, boundaries, effective_divisions)
 
