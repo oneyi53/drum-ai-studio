@@ -132,7 +132,7 @@ jobs:
           test -x packaging-dist/drumai-backend/drumai-backend
           find packaging-dist/drumai-backend -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null || true
           find packaging-dist/drumai-backend \( -name "*.so" -o -name "*.dylib" \) -exec strip -x {} + 2>/dev/null || true
-          strip -x packaging-dist/drumai-backend/drumai-backend 2>/dev/null || true
+          # NOTE: never strip the PyInstaller executable itself - it corrupts the appended PKG archive (run #4 smoke failure)
           du -sh packaging-dist/drumai-backend
 
       - name: Assemble DrumAI Studio.app (small)
