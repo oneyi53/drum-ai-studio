@@ -73,6 +73,58 @@ export function notesFromEvents(events: DrumEventLike[]): RollNote[] {
     }));
 }
 
+/** Verifier-suppressed events ride the roll as ghost notes: same shape,
+ * but their note ids carry this prefix so every commit path can tell
+ * them apart from real events. Ghosts are display-only — they never
+ * enter the model until the user restores one, which is an ordinary
+ * "added" commit (a manual event). */
+export const GHOST_ID_PREFIX = "ghost:";
+
+export function ghostNoteId(eventId: string): string {
+  return GHOST_ID_PREFIX + eventId;
+}
+
+export function isGhostNoteId(id: unknown): boolean {
+  return String(id).startsWith(GHOST_ID_PREFIX);
+}
+
+export function ghostNotesFromEvents(events: DrumEventLike[]): RollNote[] {
+  return notesFromEvents(events).map((note) => ({ ...note, id: ghostNoteId(String(note.id)) }));
+}
+
+export function stripGhostNotes(notes: RollNote[]): RollNote[] {
+  return notes.filter((note) => !isGhostNoteId(note.id));
+}
+
+/**
+ * Ghost gestures inside one committed roll value: a ghost whose start,
+ * lane or velocity moved becomes a restore (an "added" entry carrying
+ * its final values); a ghost deleted from the value is ignored (it
+ * snaps back — suppression is not user deletion). Untouched ghosts
+ * produce nothing.
+ */
+export function extractGhostRestores(before: RollNote[], after: RollNote[]): RollCommit["added"] {
+  const beforeById = new Map(before.map((note) => [String(note.id), note]));
+  const restores: RollCommit["added"] = [];
+  for (const note of after) {
+    if (!isGhostNoteId(note.id)) continue;
+    const original = beforeById.get(String(note.id));
+    if (!original) continue;
+    const moved =
+      Math.abs(note.start - original.start) > TIME_EPSILON ||
+      note.pitch !== original.pitch ||
+      velocityToMidi(note.velocity) !== velocityToMidi(original.velocity);
+    if (moved) {
+      restores.push({
+        time_seconds: Math.max(0, note.start),
+        instrument: pitchToInstrument(note.pitch),
+        velocity: velocityToMidi(note.velocity),
+      });
+    }
+  }
+  return restores;
+}
+
 
 /** Validate a user-entered MIDI velocity without silently coercing invalid input. */
 export function parseMidiVelocity(value: string): number | null {

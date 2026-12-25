@@ -28,10 +28,14 @@ import {
   MAX_PITCH,
   MIN_PITCH,
   diffNotes,
+  extractGhostRestores,
+  ghostNotesFromEvents,
+  isGhostNoteId,
   notesFromEvents,
   nudgeRollNote,
   parseMidiVelocity,
   pitchToInstrument,
+  stripGhostNotes,
   type RollCommit,
   type RollNote,
 } from "./drumRoll";
@@ -49,6 +53,11 @@ const INSTRUMENTS = DRUM_LANES.map((lane) => lane.instrument);
 
 type DrumPianoRollProps = {
   events: DrumEventLike[];
+  /** Verifier-suppressed events shown as ghost notes (display-only;
+   * dragging one restores it as a manual event, deleting snaps back). */
+  ghostEvents?: DrumEventLike[];
+  /** Restore one suppressed event unchanged (ghost click + button). */
+  onRestoreGhost?: (eventId: string) => void;
   durationSeconds: number;
   /** Grid step in seconds (a 16th note at the current tempo). */
   gridStepSeconds: number;
@@ -80,6 +89,8 @@ type DrumPianoRollProps = {
 
 export default function DrumPianoRoll({
   events,
+  ghostEvents = [],
+  onRestoreGhost,
   durationSeconds,
   gridStepSeconds,
   barMarks,
@@ -112,6 +123,10 @@ export default function DrumPianoRoll({
   const bodyRef = React.useRef<HTMLDivElement | null>(null);
   const [auditionEnabled, setAuditionEnabled] = React.useState(false);
   const auditionContextRef = React.useRef<AudioContext | null>(null);
+  /** Suppressed event the user clicked (ghost notes never enter the
+   * real selection, so they keep their own selection state). */
+  const [selectedGhostId, setSelectedGhostId] = React.useState<string | null>(null);
+  const selectedGhost = ghostEvents.find((event) => event.id === selectedGhostId) ?? null;
 
   const audition = (instrument: string, velocity: number) => {
     if (!auditionEnabled || typeof window === "undefined" || !window.AudioContext) return;
@@ -138,10 +153,12 @@ export default function DrumPianoRoll({
   }, [selectedEventId, events]);
 
   React.useEffect(() => {
-    const next = notesFromEvents(events);
+    const next = [...notesFromEvents(events), ...ghostNotesFromEvents(ghostEvents)];
     baselineRef.current = next;
     setDraftNotes(next);
-  }, [events]);
+    setSelectedGhostId((current) =>
+      current && ghostEvents.some((event) => event.id === current) ? current : null);
+  }, [events, ghostEvents]);
 
   const selectedNote =
     draftNotes.find((note) => String(note.id) === selectedEventId) ?? null;
@@ -263,11 +280,19 @@ export default function DrumPianoRoll({
 
   const handleCommitted = (value: readonly RollNote[]) => {
     const next = [...value];
-    const commit = diffNotes(baselineRef.current, next, events);
+    // Ghosts are display-only: strip them before diffing so untouched
+    // ghosts never read as "added". A dragged ghost becomes a restore
+    // (an added manual event at its final position); a deleted ghost
+    // snaps back because the baseline keeps it.
+    const restores = extractGhostRestores(baselineRef.current, next);
+    const commit = diffNotes(stripGhostNotes(baselineRef.current), stripGhostNotes(next), events);
+    commit.added.push(...restores);
     baselineRef.current = next;
     setDraftNotes(next);
     if (commit.added.length || commit.changed.length || commit.removed.length) {
-      commit.added.forEach((note) => audition(note.instrument, note.velocity));
+      commit.added
+        .slice(0, commit.added.length - restores.length)
+        .forEach((note) => audition(note.instrument, note.velocity));
       onCommit(commit);
     }
   };
@@ -280,7 +305,7 @@ export default function DrumPianoRoll({
           <h3>鼓 lane 钢琴卷帘</h3>
         </div>
         <span>
-          {draftNotes.length} 个鼓点 · 点击空白处画音，拖动移音，拖到别的
+          {events.length} 个鼓点{ghostEvents.length ? ` · ${ghostEvents.length} 个抑制项（虚线幽灵音符）` : ""} · 点击空白处画音，拖动移音，拖到别的
           lane 改鼓件
         </span>
         <button type="button" className={auditionEnabled ? "drum-audition-on" : ""}
@@ -335,6 +360,14 @@ export default function DrumPianoRoll({
               onKeyDown={(input) => { if (input.key === "Enter") { input.preventDefault(); commitVelocity(selectedEventId!); input.currentTarget.blur(); } }}
               onBlur={() => commitVelocity(selectedEventId!)} />
           </label>
+        )}
+        {selectedGhost && (
+          <span className="drum-roll-ghost-actions">
+            <small>已选抑制项：{selectedGhost.instrument} · {selectedGhost.time_seconds.toFixed(3)}s（拖动它也可恢复）</small>
+            <button type="button" onClick={() => { onRestoreGhost?.(selectedGhost.id); setSelectedGhostId(null); }}>
+              恢复此鼓点
+            </button>
+          </span>
         )}
         <span className="drum-roll-zoom" role="group" aria-label="卷帘缩放">
           <button type="button" onClick={zoomOut} title="缩小（看到更长一段）">− 缩小</button>
@@ -407,15 +440,22 @@ export default function DrumPianoRoll({
                   <PianoRoll.Notes>
                     {(note) => {
                       const instrument = pitchToInstrument(note.pitch);
+                      const ghost = isGhostNoteId(note.id);
+                      const ghostEventId = ghost ? String(note.id).slice("ghost:".length) : null;
                       return (
                         <PianoRoll.Note
                           key={note.id}
                           note={note}
-                          className={isLaneVisible(instrument) ? undefined : "drum-roll-hidden"}
+                          className={(isLaneVisible(instrument) ? "" : "drum-roll-hidden") + (ghost ? " drum-roll-ghost" : "")}
                         >
                           <span
-                            className="drum-note-fill"
-                            onPointerDown={() => audition(instrument, Math.max(1, Math.round((note.velocity ?? 0.756) * 127)))}
+                            className={"drum-note-fill" + (ghost ? " drum-note-ghost" : "") + (ghost && selectedGhostId === ghostEventId ? " drum-note-ghost-selected" : "")}
+                            onPointerDown={() => {
+                              // Ghosts never sound; clicking one selects it
+                              // for the restore button instead.
+                              if (ghost) { setSelectedGhostId(ghostEventId); return; }
+                              audition(instrument, Math.max(1, Math.round((note.velocity ?? 0.756) * 127)));
+                            }}
                             onContextMenu={(event: React.MouseEvent) => {
                               event.preventDefault();
                               event.stopPropagation();
@@ -431,7 +471,7 @@ export default function DrumPianoRoll({
                               background:
                                 INSTRUMENT_COLORS[instrument] ?? "#94a3b8",
                             }}
-                            title={`${instrument} · ${note.start.toFixed(3)}s`}
+                            title={ghost ? `${instrument} · ${note.start.toFixed(3)}s · 验证器抑制的疑似误触发，点击后可恢复` : `${instrument} · ${note.start.toFixed(3)}s`}
                           />
                           <PianoRoll.NoteHandle edge="start" />
                           <PianoRoll.NoteHandle edge="end" />
@@ -443,7 +483,7 @@ export default function DrumPianoRoll({
                   <Timeline.Playhead className="drum-roll-playhead" />
                 </PianoRoll.Grid>
                 <PianoRoll.VelocityLane className="drum-roll-velocity">
-                  {draftNotes.map((note) => {
+                  {draftNotes.filter((note) => !isGhostNoteId(note.id)).map((note) => {
                     const instrument = pitchToInstrument(note.pitch);
                     return (
                       <PianoRoll.Velocity

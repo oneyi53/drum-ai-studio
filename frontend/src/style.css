@@ -284,3 +284,23 @@ footer{font-size:11px;line-height:1.7;color:#687286;margin-top:24px}
 /* --- Timeline solo toggle --- */
 .timeline-lane-filters label button{border:1px solid #ffffff24;border-radius:4px;background:#222b39;color:#c9f36b;padding:1px 5px;font-size:9px;cursor:pointer;margin-left:2px}
 .timeline-solo-on{background:#c9f36b!important;color:#141a0e!important;border-color:#c9f36b!important;font-weight:700}
+
+/* --- Render verifier (Phase 0b) --- */
+.verifier-banner{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:12px;padding:10px 12px;border:1px dashed #c9f36b66;border-radius:10px;background:#1b2230}
+.verifier-banner-text{color:#dbe4f0;font-size:13px}
+.verifier-toggle{display:inline-flex;align-items:center;gap:5px;color:#c9d4e6;font-size:12px;cursor:pointer}
+.verifier-banner button{border:1px solid #ffffff24;border-radius:7px;background:#222b39;color:#edf0f7;padding:6px 10px;font-size:12px;cursor:pointer}
+.verifier-banner button:hover:not(:disabled){border-color:#c9f36b;color:#c9f36b}
+.verifier-banner button:disabled{opacity:.45;cursor:default}
+.verifier-ghost-actions{display:inline-flex;align-items:center;gap:8px;color:#9fb0cc}
+.verifier-notice{margin-top:8px;padding:8px 12px;border:1px solid #ffffff1f;border-radius:10px;background:#191e29;color:#9fb0cc;font-size:12px}
+.timeline-ghost{background:transparent!important;border:1px dashed #9fb0cc;opacity:.55}
+.timeline-ghost:hover,.timeline-ghost.selected{border-color:#edf0f7;opacity:.9}
+.drum-note-ghost{opacity:.3!important;outline:1px dashed #dbe4f0;outline-offset:-1px}
+.drum-note-ghost-selected{opacity:.55!important;outline:2px solid #edf0f7}
+.drum-roll-ghost-actions{display:inline-flex;align-items:center;gap:8px;color:#9fb0cc}
+.drum-roll-ghost-actions button{border:1px solid #ffffff24;border-radius:7px;background:#222b39;color:#edf0f7;padding:6px 10px;font-size:12px;cursor:pointer}
+.drum-roll-ghost-actions button:hover{border-color:#c9f36b;color:#c9f36b}
+.suppressed-section-row td{background:#1b2230;color:#9fb0cc;font-size:12px}
+.suppressed-event-row{opacity:.6}
+.suppressed-event-row td{border-top:1px dashed #ffffff1f}

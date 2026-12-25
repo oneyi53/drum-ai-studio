@@ -14,11 +14,17 @@ type DrumEvent = {
   instrument: string;
   velocity: number;
   manually_corrected: boolean;
+  /** Verifier margin score; present on suppressed events. */
+  verifier_score?: number | null;
 };
 
 type Performance = {
   duration_seconds: number;
   events: DrumEvent[];
+  /** Kick events the render verifier suppressed (absent in old files). */
+  suppressed_events?: DrumEvent[];
+  /** "applied" | "skipped: <reason>" | "fallback: <reason>". */
+  verifier_status?: string;
   tempo_map?: { time_seconds: number; bpm: number; numerator: number; denominator: number }[];
 };
 
@@ -38,6 +44,8 @@ type AnalysisSummary = {
   totalEvents: number;
   instruments: Record<string, number>;
   events: DrumEvent[];
+  suppressedEvents: DrumEvent[];
+  verifierStatus: string;
   bpm: number;
   tempoMap: NonNullable<Performance["tempo_map"]>;
 };
@@ -74,6 +82,8 @@ function summarizePerformance(
     totalEvents: performance.events.length,
     instruments,
     events: [...performance.events].sort((a, b) => a.time_seconds - b.time_seconds),
+    suppressedEvents: [...(performance.suppressed_events ?? [])].sort((a, b) => a.time_seconds - b.time_seconds),
+    verifierStatus: performance.verifier_status ?? "",
     bpm: performance.tempo_map?.[0]?.bpm ?? 120,
     tempoMap: performance.tempo_map ?? [],
   };
@@ -173,6 +183,14 @@ function App() {
     startTime: number; endTime: number; startLane: string; endLane: string;
   } | null>(null);
   const [annotationMode, setAnnotationMode] = React.useState(false);
+  /** Render-verifier UI state. The app has no persisted-settings
+   * mechanism (zoom is in-memory per project), so these toggles are
+   * local UI state only. Turning the verifier off restores every
+   * suppressed event through the normal commit pathway (one undoable
+   * history revision), so display and backend exports agree. */
+  const [verifierEnabled, setVerifierEnabled] = React.useState(true);
+  const [showSuppressed, setShowSuppressed] = React.useState(true);
+  const [selectedGhostId, setSelectedGhostId] = React.useState<string | null>(null);
   const [annotationDoneBars, setAnnotationDoneBars] = React.useState<number[]>([]);
   const [annotationNote, setAnnotationNote] = React.useState("");
   const [projectFile, setProjectFile] = React.useState<File | null>(null);
@@ -232,6 +250,27 @@ function App() {
     () => (summary ? summary.events.filter((event) => effectiveVisibleLanes.includes(event.instrument)) : []),
     [summary, effectiveVisibleLanes],
   );
+  /** Suppressed events still worth showing as ghosts: verifier on,
+   * ghosts visible, and not already restored (a restored event comes
+   * back through refreshPerformance as a real event at the same time,
+   * while the backend may keep listing it as suppressed). */
+  const ghostEvents = React.useMemo(() => {
+    if (!summary || !verifierEnabled || !showSuppressed) return [];
+    return summary.suppressedEvents.filter(
+      (ghost) => !summary.events.some(
+        (event) => event.instrument === ghost.instrument
+          && Math.abs(event.time_seconds - ghost.time_seconds) <= 0.002,
+      ),
+    );
+  }, [summary, verifierEnabled, showSuppressed]);
+  const visibleGhostEvents = React.useMemo(
+    () => ghostEvents.filter((event) => effectiveVisibleLanes.includes(event.instrument)),
+    [ghostEvents, effectiveVisibleLanes],
+  );
+  const selectedGhost = ghostEvents.find((event) => event.id === selectedGhostId) ?? null;
+  const verifierNotice = summary && (summary.verifierStatus.startsWith("skipped") || summary.verifierStatus.startsWith("fallback"))
+    ? summary.verifierStatus
+    : null;
   /** Shared zoom setter: records the zoom against the current project so
    * switching projects restores each project's own zoom. */
   const applyZoom = (next: number | null) => {
@@ -500,6 +539,7 @@ function App() {
     setZoom(zoomByProjectRef.current.get(projectId) ?? null);
     setQuantizePreview(null);
     setSelectedEventIds([]);
+    setSelectedGhostId(null);
     const tempoResponse = await fetch(`${API_BASE}/api/projects/${projectId}/tempo`);
     if (tempoResponse.ok) {
       const tempo = await tempoResponse.json() as { ratio?: number };
@@ -687,6 +727,54 @@ function App() {
     }
   }
 
+  /** Restore suppressed events through the same atomic commit pathway
+   * as roll gestures: each becomes a manual event (manually_corrected
+   * server-side), one history revision, exports pick it up. */
+  async function restoreSuppressedEvents(targets: DrumEvent[]) {
+    if (!summary || !targets.length) return;
+    setSaving(true);
+    try {
+      const response = await fetch(`${API_BASE}/api/projects/${summary.projectId}/events/commit`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          added: targets.map((event) => ({
+            time_seconds: event.time_seconds,
+            instrument: event.instrument,
+            velocity: event.velocity,
+          })),
+          changed: [],
+          removed: [],
+        }),
+      });
+      const result = await response.json() as Record<string, unknown>;
+      if (!response.ok) throw new Error(responseError(result, "恢复抑制项失败"));
+      await refreshPerformance(summary.projectId, summary.jobId);
+      setSelectedGhostId(null);
+      setMessage(targets.length === 1
+        ? `已恢复抑制的 ${targets[0].instrument}（${targets[0].time_seconds.toFixed(3)}s），记为人工修订，导出已包含。`
+        : `已恢复全部 ${targets.length} 个抑制项，记为人工修订，导出已包含；一条历史记录，可撤销。`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "恢复抑制项失败");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  /** Verifier off = suppressed events count as normal events again.
+   * Implemented as a restore-all commit so backend exports (MIDI /
+   * MusicXML / PDF / CSV / project file) include them too; turning it
+   * back on only re-arms the display — re-suppression happens on the
+   * next analysis run, and restored (manual) events are never
+   * re-suppressed. */
+  function toggleVerifier(enabled: boolean) {
+    setVerifierEnabled(enabled);
+    if (!enabled && summary && ghostEvents.length) {
+      void restoreSuppressedEvents(ghostEvents);
+    } else if (enabled) {
+      setMessage("验证器已开启：抑制会在下一次分析时重新应用；已恢复的人工鼓点不会再被抑制。");
+    }
+  }
+
   async function downloadSourceAudio() {
     if (!summary) return;
     setSaving(true);
@@ -819,6 +907,12 @@ function App() {
   function timelinePointerDown(event: React.PointerEvent<HTMLDivElement>) {
     if (!summary || saving) return;
     const target = event.target as HTMLElement;
+    // Ghost hits are display-only: select for restore, never drag.
+    const ghostHit = target.closest(".timeline-ghost") as HTMLElement | null;
+    if (ghostHit?.dataset.ghostId) {
+      setSelectedGhostId(ghostHit.dataset.ghostId);
+      return;
+    }
     const track = target.closest(".timeline-track") as HTMLElement | null;
     if (!track) return;
     const lane = (track.closest(".timeline-lane") as HTMLElement | null)?.dataset.lane;
@@ -1097,6 +1191,45 @@ function App() {
             <button disabled={saving || !history.can_redo} onClick={() => void moveHistory("redo")}>↷ 重做</button>
             <small>历史版本 {history.current_revision}</small>
           </div>
+          {(summary.suppressedEvents.length > 0 || summary.verifierStatus) && (
+            <div className="verifier-banner" aria-label="渲染验证器状态">
+              <span className="verifier-banner-text">
+                {ghostEvents.length > 0
+                  ? `验证器抑制了 ${ghostEvents.length} 个疑似误触发底鼓（虚线幽灵音符，不进导出；点选后可恢复）`
+                  : summary.suppressedEvents.length > 0
+                    ? `验证器抑制的 ${summary.suppressedEvents.length} 个底鼓已全部恢复`
+                    : "验证器未抑制任何底鼓"}
+              </span>
+              <label className="verifier-toggle">
+                <input type="checkbox" checked={verifierEnabled} disabled={saving}
+                  onChange={(event) => toggleVerifier(event.target.checked)} />
+                验证器
+              </label>
+              <label className="verifier-toggle">
+                <input type="checkbox" checked={showSuppressed} disabled={!verifierEnabled}
+                  onChange={(event) => setShowSuppressed(event.target.checked)} />
+                显示抑制项
+              </label>
+              {ghostEvents.length > 0 && (
+                <button type="button" disabled={saving} onClick={() => void restoreSuppressedEvents(ghostEvents)}>
+                  全部恢复
+                </button>
+              )}
+              {selectedGhost && (
+                <span className="verifier-ghost-actions">
+                  <small>已选抑制项：{selectedGhost.instrument} · {selectedGhost.time_seconds.toFixed(3)}s{typeof selectedGhost.verifier_score === "number" ? ` · 验证分 ${selectedGhost.verifier_score.toFixed(2)}` : ""}</small>
+                  <button type="button" disabled={saving} onClick={() => void restoreSuppressedEvents([selectedGhost])}>
+                    恢复此鼓点
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
+          {verifierNotice && (
+            <div className="verifier-notice" role="note">
+              验证器本次未应用（{verifierNotice}），底鼓按模型原始结果显示。
+            </div>
+          )}
           <div className="transport-bar" aria-label="走带控制">
             <button
               type="button"
@@ -1310,6 +1443,11 @@ function App() {
           />
           <DrumPianoRoll
             events={summary.events}
+            ghostEvents={visibleGhostEvents}
+            onRestoreGhost={(eventId) => {
+              const target = ghostEvents.find((event) => event.id === eventId);
+              if (target) void restoreSuppressedEvents([target]);
+            }}
             durationSeconds={summary.durationSeconds}
             gridStepSeconds={60 / summary.bpm / 4}
             barMarks={waveformBars.map((bar) => ({ value: bar.start, label: String(bar.number) }))}
@@ -1341,6 +1479,7 @@ function App() {
           />
           <DrumStaff
             events={summary.events}
+            ghostEvents={visibleGhostEvents}
             bars={waveformBars}
             visibleInstruments={effectiveVisibleLanes}
             selectedEventId={selectedEventId}
@@ -1412,6 +1551,14 @@ function App() {
                       : `${basePercent}%`;
                     return <button key={event.id} data-event-id={event.id} type="button" className={`timeline-hit ${selectedEventId === event.id || selectedEventIds.includes(event.id) ? "selected" : ""} ${activeEventId === event.id ? "active" : ""}`} style={{ left: previewLeft, opacity: 0.45 + (event.velocity / 127) * 0.55 }} title={`${lane} · ${event.time_seconds.toFixed(3)}s · velocity ${event.velocity}`} aria-label={`选择 ${lane} ${event.time_seconds.toFixed(3)} 秒鼓点`} onClick={() => { if (suppressTimelineClickRef.current) { suppressTimelineClickRef.current = false; return; } setSelectedEventId(event.id); if (audioRef.current) audioRef.current.currentTime = event.time_seconds; setAudioTime(event.time_seconds); }} />;
                   })}
+                  {visibleGhostEvents.filter((event) => event.instrument === lane).map((event) => (
+                    <button key={`ghost-${event.id}`} type="button" data-ghost-id={event.id}
+                      className={`timeline-hit timeline-ghost ${selectedGhostId === event.id ? "selected" : ""}`}
+                      style={{ left: `${event.time_seconds / summary.durationSeconds * 100}%` }}
+                      title={`${lane} · ${event.time_seconds.toFixed(3)}s · 验证器抑制的疑似误触发，点击后在上方恢复`}
+                      aria-label={`选择被抑制的 ${lane} ${event.time_seconds.toFixed(3)} 秒鼓点`}
+                      onClick={() => { setSelectedGhostId(event.id); if (audioRef.current) audioRef.current.currentTime = event.time_seconds; setAudioTime(event.time_seconds); }} />
+                  ))}
                 </div></div>;
               })}
             </div></div>
@@ -1456,6 +1603,19 @@ function App() {
                     <td><input aria-label="力度" type="number" min="1" max="127" defaultValue={event.velocity} onBlur={(input) => { const value = Number(input.currentTarget.value); if (value !== event.velocity) void editEvent(event.id, { velocity: value }); }} /></td>
                     <td>{event.manually_corrected ? "人工修订" : "模型"}</td>
                     <td><button className="delete-event" disabled={saving} onClick={() => void removeEvent(event.id)}>删除</button></td>
+                  </tr>
+                ))}
+                {ghostEvents.length > 0 && (
+                  <tr className="suppressed-section-row"><td colSpan={6}>验证器抑制项（{ghostEvents.length} 个，不进导出；恢复后记为人工修订）</td></tr>
+                )}
+                {ghostEvents.map((event) => (
+                  <tr key={`suppressed-${event.id}`} className={`suppressed-event-row ${selectedGhostId === event.id ? "selected-event-row" : ""}`}>
+                    <td>—</td>
+                    <td>{event.time_seconds.toFixed(3)}</td>
+                    <td>{event.instrument}</td>
+                    <td>{event.velocity}</td>
+                    <td>验证器抑制{typeof event.verifier_score === "number" ? ` · 验证分 ${event.verifier_score.toFixed(2)}` : ""}</td>
+                    <td><button type="button" disabled={saving} onClick={() => void restoreSuppressedEvents([event])}>恢复</button></td>
                   </tr>
                 ))}
               </tbody>

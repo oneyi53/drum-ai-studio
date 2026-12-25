@@ -10,11 +10,15 @@ import test from "node:test";
 import {
   HIT_NOTE_LENGTH,
   diffNotes,
+  extractGhostRestores,
+  ghostNotesFromEvents,
   instrumentToPitch,
+  isGhostNoteId,
   notesFromEvents,
   nudgeRollNote,
   parseMidiVelocity,
   pitchToInstrument,
+  stripGhostNotes,
   velocityToMidi,
   type DrumEventLike,
   type RollNote,
@@ -144,4 +148,47 @@ test("nudgeRollNote moves by a sixteenth, clamps song bounds and changes adjacen
 test("nudgeRollNote moves by the containing measure when requested", () => {
   const note = { ...notesFromEvents(EVENTS)[0], start: 1.25 };
   assert.equal(nudgeRollNote(note, "right", 0.125, 8, [{ value: 0, label: "1" }, { value: 2, label: "2" }, { value: 4, label: "3" }], true).start, 3.25);
+});
+
+const GHOSTS: DrumEventLike[] = [
+  { id: "g1", time_seconds: 1.5, instrument: "kick", velocity: 90 },
+  { id: "g2", time_seconds: 2.5, instrument: "kick", velocity: 70 },
+];
+
+test("ghost notes carry the ghost id prefix and strip cleanly", () => {
+  const ghosts = ghostNotesFromEvents(GHOSTS);
+  assert.equal(ghosts.length, 2);
+  assert.ok(ghosts.every((note) => isGhostNoteId(note.id)));
+  assert.equal(stripGhostNotes([...notesFromEvents(EVENTS), ...ghosts]).length, EVENTS.length);
+});
+
+test("untouched or deleted ghosts produce no restores", () => {
+  const before = [...notesFromEvents(EVENTS), ...ghostNotesFromEvents(GHOSTS)];
+  assert.deepEqual(extractGhostRestores(before, before), []);
+  const deleted = before.filter((note) => !isGhostNoteId(note.id));
+  assert.deepEqual(extractGhostRestores(before, deleted), []);
+});
+
+test("a dragged ghost becomes a restore at its final position", () => {
+  const before = [...notesFromEvents(EVENTS), ...ghostNotesFromEvents(GHOSTS)];
+  const after = before.map((note) =>
+    String(note.id) === "ghost:g1" ? { ...note, start: 1.75 } : note);
+  assert.deepEqual(extractGhostRestores(before, after), [
+    { time_seconds: 1.75, instrument: "kick", velocity: 90 },
+  ]);
+});
+
+test("a ghost dragged to another lane restores as that instrument", () => {
+  const before = ghostNotesFromEvents(GHOSTS);
+  const after = before.map((note) =>
+    String(note.id) === "ghost:g2" ? { ...note, pitch: instrumentToPitch("snare") } : note);
+  assert.deepEqual(extractGhostRestores(before, after), [
+    { time_seconds: 2.5, instrument: "snare", velocity: 70 },
+  ]);
+});
+
+test("stripped diff ignores ghosts entirely", () => {
+  const before = [...notesFromEvents(EVENTS), ...ghostNotesFromEvents(GHOSTS)];
+  const commit = diffNotes(stripGhostNotes(before), stripGhostNotes(before), EVENTS);
+  assert.deepEqual(commit, { added: [], changed: [], removed: [] });
 });
