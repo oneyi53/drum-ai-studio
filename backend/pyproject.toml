@@ -20,6 +20,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Engine worker runtime (DrumScript + ADTOF kick lane). The API image
+# does not need these; the worker installs the 'engine' extra.
+engine = [
+  "torch>=2.0,<3.0",
+  "librosa>=0.10,<1.0",
+]
 dev = [
   "pytest>=8.3,<9.0",
   "httpx>=0.27,<1.0",

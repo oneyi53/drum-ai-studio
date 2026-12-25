@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .beat_this_tempo import correct_tempo_map, resolve_checkpoint
-from .drum_events import DrumInstrument, DrumPerformance
+from .drum_events import DrumEvent, DrumInstrument, DrumPerformance
 from .midi_adapter import midi_to_performance, performance_to_midi
 
 
@@ -344,6 +345,232 @@ def apply_crash_decay_suppression(
     return performance.model_copy(update={"events": kept})
 
 
+def apply_adtof_kick_lane(
+    performance: DrumPerformance,
+    mix_path: Path,
+    drums_stem: Path,
+    *,
+    predict_fn=None,
+    verify_fn=None,
+) -> DrumPerformance:
+    """Replace the kick lane with ADTOF step400 + render verifier (Phase 0b).
+
+    ADTOF runs on the raw mix; the verifier runs on the separated drums
+    stem. Kept kicks become model events; suppressed kicks move to
+    ``suppressed_events`` (restorable, excluded from score/exports).
+    Manually corrected kicks are never suppressed. Any failure (weights
+    missing, verifier skip) falls back to the DrumScript kick lane
+    unchanged and records the reason in ``verifier_status``.
+
+    The Rust kick-lane binary (``drum-transcribe kick-lane``, proven
+    event-identical to the Python lane on the frozen MDB inputs) is tried
+    first when installed; any Rust-side failure falls back to the Python
+    lane with the reason recorded in ``verifier_status``.
+    """
+    manual_kicks = [
+        e
+        for e in performance.events
+        if e.instrument is DrumInstrument.KICK and e.manually_corrected
+    ]
+    rust_note: str | None = None
+    try:
+        kept, suppressed, rust_status = _run_rust_kick_lane(mix_path, drums_stem)
+    except _RustKickUnavailable as exc:
+        rust_note = f"rust kick-lane unavailable ({exc}); python path used"
+    else:
+        if rust_status.startswith("skipped"):
+            rust_note = (
+                f"rust kick-lane unavailable (rust verifier {rust_status}); "
+                "python path used"
+            )
+        else:
+            return _merge_kick_lane(
+                performance, manual_kicks, kept, suppressed, f"rust: {rust_status}"
+            )
+    if predict_fn is None or verify_fn is None:
+        from .adtof_kick import predict_kick
+        from .kick_verifier import verify_kicks
+
+        predict_fn = predict_fn or predict_kick
+        verify_fn = verify_fn or verify_kicks
+    from .adtof_kick import AdtofUnavailableError
+
+    def _with_rust_note(status: str) -> str:
+        return f"{status}; {rust_note}" if rust_note else status
+
+    try:
+        adtof = predict_fn(mix_path)
+        protected = [(e.time_seconds, e.confidence or 1.0) for e in manual_kicks]
+        result = verify_fn(drums_stem, adtof.kicks, adtof.onsets, protected)
+    except (AdtofUnavailableError, OSError, RuntimeError) as exc:
+        return performance.model_copy(
+            update={"verifier_status": _with_rust_note(f"fallback: {exc}")}
+        )
+    if result.status.startswith("skipped"):
+        return performance.model_copy(
+            update={"verifier_status": _with_rust_note(f"fallback: {result.status}")}
+        )
+    return _merge_kick_lane(
+        performance,
+        manual_kicks,
+        result.kept,
+        result.suppressed,
+        _with_rust_note(result.status),
+    )
+
+
+def _merge_kick_lane(
+    performance: DrumPerformance,
+    manual_kicks: list,
+    kept: list,
+    suppressed: list,
+    status: str,
+) -> DrumPerformance:
+    """Build the merged performance from scored kept/suppressed kicks.
+
+    Shared by the Rust and Python lanes so both produce identical event
+    records: kept kicks become model events, manually corrected kicks
+    keep their original records (and win over a model kick at the same
+    time), suppressed kicks move to ``suppressed_events``.
+    """
+    non_kick = [
+        e for e in performance.events if e.instrument is not DrumInstrument.KICK
+    ]
+    kept_events = [
+        DrumEvent(
+            time_seconds=s.time_seconds,
+            instrument=DrumInstrument.KICK,
+            confidence=min(1.0, max(0.0, s.prob)),
+            verifier_score=s.score,
+        )
+        for s in kept
+    ]
+    # Manually corrected kicks keep their original event records.
+    manual_times = {round(e.time_seconds, 6) for e in manual_kicks}
+    kept_events = [
+        e for e in kept_events if round(e.time_seconds, 6) not in manual_times
+    ] + manual_kicks
+    suppressed_events = [
+        DrumEvent(
+            time_seconds=s.time_seconds,
+            instrument=DrumInstrument.KICK,
+            confidence=min(1.0, max(0.0, s.prob)),
+            verifier_score=s.score,
+        )
+        for s in suppressed
+    ]
+    events = sorted(non_kick + kept_events, key=lambda e: e.time_seconds)
+    return performance.model_copy(
+        update={
+            "events": events,
+            "suppressed_events": suppressed_events,
+            "verifier_status": status,
+        }
+    )
+
+
+class _RustKickUnavailable(RuntimeError):
+    """The Rust kick-lane binary cannot serve this run; use the Python lane."""
+
+
+RUST_KICK_BIN_ENV_VAR = "DRUMAI_RUST_KICK_BIN"
+RUST_KICK_MODEL_ENV_VAR = "DRUMAI_ADTOF_ONNX"
+RUST_KICK_TIMEOUT_SECONDS = 600
+
+
+def _resolve_rust_kick_paths() -> tuple[Path, Path]:
+    """Resolve (binary, onnx model) for the Rust kick lane or raise."""
+    import os
+
+    backend_dir = Path(__file__).resolve().parent.parent
+    bin_candidate = os.environ.get(RUST_KICK_BIN_ENV_VAR) or (
+        backend_dir / "bin" / "drum-transcribe"
+    )
+    binary = Path(bin_candidate)
+    if not binary.is_file():
+        raise _RustKickUnavailable(f"binary not found at {binary}")
+    model_candidate = os.environ.get(RUST_KICK_MODEL_ENV_VAR) or (
+        backend_dir / "models" / "adtof_step400.onnx"
+    )
+    model = Path(model_candidate)
+    if not model.is_file():
+        raise _RustKickUnavailable(f"model not found at {model}")
+    return binary, model
+
+
+def _run_rust_kick_lane(
+    mix_path: Path, drums_stem: Path
+) -> tuple[list, list, str]:
+    """Run ``drum-transcribe kick-lane``; return (kept, suppressed, status).
+
+    Kept/suppressed are ``kick_verifier.ScoredKick`` lists. Manual kicks
+    are not passed to Rust (it runs its own inference); the caller merges
+    them back exactly as the Python lane does. Any failure — missing
+    binary/model, nonzero exit, timeout, invalid JSON — raises
+    :class:`_RustKickUnavailable` with the reason.
+    """
+    from .kick_verifier import ScoredKick
+
+    binary, model = _resolve_rust_kick_paths()
+    with tempfile.TemporaryDirectory(prefix="drumai-rust-kick-") as temp:
+        out_path = Path(temp) / "kick-lane.json"
+        try:
+            proc = subprocess.run(
+                [
+                    str(binary),
+                    "kick-lane",
+                    "--mix", str(mix_path),
+                    "--stem", str(drums_stem),
+                    "--model", str(model),
+                    "--out", str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=RUST_KICK_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise _RustKickUnavailable(
+                f"timed out after {RUST_KICK_TIMEOUT_SECONDS}s"
+            ) from None
+        except OSError as exc:
+            raise _RustKickUnavailable(f"cannot execute binary: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            tail = detail[-1] if detail else "no output"
+            raise _RustKickUnavailable(f"exit {proc.returncode}: {tail}")
+        try:
+            doc = json.loads(out_path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise _RustKickUnavailable(f"invalid output JSON: {exc}") from exc
+
+    def _parse_scored(value: object, field: str) -> list:
+        if not isinstance(value, list):
+            raise _RustKickUnavailable(f"invalid output JSON: {field} is not a list")
+        scored = []
+        for item in value:
+            try:
+                t = float(item["t"])
+                prob = float(item["prob"])
+                score = float(item["score"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise _RustKickUnavailable(
+                    f"invalid output JSON: bad {field} entry {item!r}"
+                ) from exc
+            if t < 0 or not (math.isfinite(t) and math.isfinite(prob) and math.isfinite(score)):
+                raise _RustKickUnavailable(
+                    f"invalid output JSON: non-finite {field} entry {item!r}"
+                )
+            scored.append(ScoredKick(time_seconds=t, prob=prob, score=score))
+        return scored
+
+    if not isinstance(doc, dict) or not isinstance(doc.get("status"), str):
+        raise _RustKickUnavailable("invalid output JSON: missing status string")
+    kept = _parse_scored(doc.get("kept"), "kept")
+    suppressed = _parse_scored(doc.get("suppressed"), "suppressed")
+    return kept, suppressed, doc["status"]
+
+
 def _prepare_eq_audio(audio_path: Path, work_dir: Path) -> Path:
     """Load audio at the DrumScript sample rate, apply the kick EQ curve,
     and write an EQ'd WAV for :func:`transcribe`.
@@ -526,6 +753,11 @@ class DrumScriptEngine:
             # MIDI is written from this performance, not from the
             # upstream file, so suppressed crashes do not leak back in.
             normalized = apply_crash_decay_suppression(normalized)
+            # Phase 0b: kick lane from ADTOF step400 on the raw mix +
+            # render verifier on the separated stem. Falls back to the
+            # DrumScript kick lane (with verifier_status recorded) when
+            # the weights are absent or the verifier cannot run.
+            normalized = apply_adtof_kick_lane(normalized, isolated_audio, drums_stem)
             # Tempo correction runs on the original audio (pre-EQ) inside
             # the temp dir. Without a Beat This! checkpoint this is a
             # no-op: the stock tempo map is returned unchanged.

@@ -4,7 +4,7 @@
  *
  * Layout: one system per bar, four bars per page — a long song is never
  * drawn in one go. Each bar is a 4/4 voice of 16 sixteenth slots
- * (see drumStaff.ts for the slot layout); empty slots are rests.
+ * (see drumStaffUtils.ts for the slot layout); empty slots are rests.
  * Cymbal-only slots get x noteheads; a slot mixing cymbals and drums
  * renders with normal heads (VexFlow carries one head type per note).
  *
@@ -33,7 +33,7 @@ import {
   type StaffBar,
   type TrailMode,
   type TrailState,
-} from "./drumStaff";
+} from "./drumStaffUtils";
 import type { RollCommit } from "./drumRoll";
 import { INSTRUMENT_COLORS } from "./WaveformPanel";
 import { fitZoom, wheelZoomFactor, zoomByFactor } from "./playback";
@@ -71,6 +71,9 @@ export type StaffBarInput = StaffBar;
 
 type DrumStaffProps = {
   events: DrumEventLike[];
+  /** Verifier-suppressed events drawn as muted ghost noteheads
+   * (display-only: excluded from hit-testing, clicks pass through). */
+  ghostEvents?: DrumEventLike[];
   bars: StaffBarInput[];
   /** Lanes currently shown (solo wins over hidden). */
   visibleInstruments: string[];
@@ -137,6 +140,7 @@ type DragState = {
 
 export default function DrumStaff({
   events,
+  ghostEvents = [],
   bars,
   visibleInstruments,
   selectedEventId,
@@ -197,7 +201,12 @@ export default function DrumStaff({
 
   const pageCount = Math.max(1, Math.ceil(bars.length / BARS_PER_PAGE));
   const safePage = Math.min(page, pageCount - 1);
-  const pageBars = bars.slice(safePage * BARS_PER_PAGE, (safePage + 1) * BARS_PER_PAGE);
+  // Memoized: a fresh slice every render would retrigger the VexFlow draw
+  // effect (pageBars is in its deps) and redraw the staff in a loop.
+  const pageBars = React.useMemo(
+    () => bars.slice(safePage * BARS_PER_PAGE, (safePage + 1) * BARS_PER_PAGE),
+    [bars, safePage],
+  );
   const pageSpanSeconds =
     pageBars.length > 0 ? pageBars[pageBars.length - 1].end - pageBars[0].start : 0;
   const fitWidth = Math.max(320, containerWidth - 4);
@@ -239,7 +248,11 @@ export default function DrumStaff({
         return;
       }
     const visibleEvents = events.filter((event) => visibleSet.has(event.instrument));
-    const laid = buildStaffBars(visibleEvents, pageBars);
+    const visibleGhosts = ghostEvents.filter((event) => visibleSet.has(event.instrument));
+    const ghostIds = new Set(visibleGhosts.map((event) => event.id));
+    // Real events first: buildStaffBars collapses same-instrument hits
+    // in one slot, and a real hit must win over a ghost in that slot.
+    const laid = buildStaffBars([...visibleEvents, ...visibleGhosts], pageBars);
     host.innerHTML = "";
     const width = drawWidth;
     const height = STAVE_TOP + pageBars.length * STAVE_HEIGHT + 8;
@@ -284,6 +297,11 @@ export default function DrumStaff({
           autoStem: true,
           ...(allCymbal ? { type: "x" as const } : {}),
         });
+        ascending.forEach((hit, keyIndex) => {
+          if (ghostIds.has(hit.eventId)) {
+            note.setKeyStyle(keyIndex, { fillStyle: "#5b6b85", strokeStyle: "#5b6b85" });
+          }
+        });
         noteRefs.push({
           note,
           slotIndex: slot.index,
@@ -301,6 +319,9 @@ export default function DrumStaff({
       for (const ref of noteRefs) {
         const ys = ref.note.getYs();
         ref.hits.forEach((hit, keyIndex) => {
+          // Ghost noteheads are display-only: no hit-testing, so staff
+          // clicks/drags never grab a suppressed event.
+          if (ghostIds.has(hit.eventId)) return;
           hits.push({
             eventId: hit.eventId,
             instrument: hit.instrument,
@@ -342,7 +363,7 @@ export default function DrumStaff({
     }
     setGeometry({ hits, bars: barGeometry, pxPerStep, stepRef, yRef });
     }
-  }, [events, pageBars, safePage, visibleSet, containerWidth, zoom, drawWidth]);
+  }, [events, ghostEvents, pageBars, safePage, visibleSet, containerWidth, zoom, drawWidth]);
 
   /** Reset the trail when the bar grid is rebuilt (new project / tempo). */
   const barsKey = bars.length
