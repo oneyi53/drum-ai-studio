@@ -1,0 +1,226 @@
+# Build DrumAI Studio for macOS arm64 as TWO packages (unsigned test):
+#   1. DrumAI-Studio-mac-arm64.zip - small .app (frontend + frozen
+#      backend WITHOUT the ML engine; UI/projects/PDF work alone,
+#      /api/health reports transcription_engine=not_installed)
+#   2. drumai-engine-macos-arm64.zip - engine pack: relocatable
+#      python-build-standalone Python (via uv) + torch/demucs/
+#      drumscript/librosa + backend code + Rust kick-lane binary/model.
+# Unzip drumai-engine/ beside the .app (or into
+# ~/Library/Application Support/DrumAI Studio/engine); the launcher
+# then runs the backend under the engine Python for full analysis.
+# A plain venv zip would break (absolute paths in shebangs/pyvenv.cfg);
+# python-build-standalone is relocatable, hence uv-managed Python.
+# Rust/ONNX steps mirror build-rust-kick-lane.yml (route B model).
+name: build-mac-app
+on:
+  push:
+    paths:
+      - ".github/workflows/build-mac-app.yml"
+      - "packaging/**"
+jobs:
+  build-mac-app:
+    runs-on: macos-26
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build frontend (same-origin API)
+        working-directory: frontend
+        env:
+          VITE_API_BASE_URL: ""
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+          npm run build
+          test -f dist/index.html
+
+      - name: Decode Rust assets and verify SHA256
+        run: |
+          set -euo pipefail
+          cd rust/drum-transcribe
+          base64 -d < assets/filterbank.f32.bin.b64 > assets/filterbank.f32.bin
+          echo "9cb9ad4e1aca94be8b901eb84a983d01d7533e4bc5aab1062910441eecb48703  assets/filterbank.f32.bin" | shasum -a 256 -c -
+          base64 -d < assets/adtof_step400_delta.pth.b64 > /tmp/adtof_step400_delta.pth
+          echo "f4325dbd2ca6c0a109c1452b988e504ce4e94f26e78cdbffb17535870c2ddbcf  /tmp/adtof_step400_delta.pth" | shasum -a 256 -c -
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build drum-transcribe (release, aarch64-apple-darwin)
+        working-directory: rust/drum-transcribe
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin
+          test -x target/aarch64-apple-darwin/release/drum-transcribe
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build Python deps (app freeze + ONNX export)
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install ./backend
+          python -m pip install torch onnx numpy "onnxruntime==1.32.0" pyinstaller uv
+
+      - name: Build adtof_step400.onnx (route B)
+        run: |
+          set -euo pipefail
+          python backend/scripts/build_adtof_onnx.py \
+            --delta /tmp/adtof_step400_delta.pth \
+            --out /tmp/adtof_step400.onnx \
+            --base-cache /tmp/adtof_base_weights.pth
+          test -s /tmp/adtof_step400.onnx
+
+      - name: Freeze small backend with PyInstaller (no ML engine)
+        run: |
+          set -euo pipefail
+          python -m PyInstaller --noconfirm --onedir \
+            --name drumai-backend \
+            --paths backend \
+            --collect-all verovio \
+            --exclude-module torch \
+            --exclude-module torchaudio \
+            --exclude-module demucs \
+            --exclude-module drumscript \
+            --exclude-module librosa \
+            --exclude-module numba \
+            --exclude-module llvmlite \
+            --exclude-module scipy \
+            --exclude-module sklearn \
+            --exclude-module matplotlib \
+            --exclude-module music21 \
+            --exclude-module pandas \
+            --exclude-module IPython \
+            --exclude-module notebook \
+            --exclude-module pytest \
+            --exclude-module tkinter \
+            --hidden-import uvicorn.logging \
+            --hidden-import uvicorn.loops.auto \
+            --hidden-import uvicorn.protocols.http.auto \
+            --hidden-import uvicorn.protocols.websockets.auto \
+            --hidden-import uvicorn.lifespan.on \
+            --distpath packaging-dist \
+            --workpath packaging-build \
+            packaging/mac_app_entry.py
+          test -x packaging-dist/drumai-backend/drumai-backend
+          find packaging-dist/drumai-backend -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null || true
+          find packaging-dist/drumai-backend \( -name "*.so" -o -name "*.dylib" \) -exec strip -x {} + 2>/dev/null || true
+          strip -x packaging-dist/drumai-backend/drumai-backend 2>/dev/null || true
+          du -sh packaging-dist/drumai-backend
+
+      - name: Assemble DrumAI Studio.app (small)
+        run: |
+          set -euo pipefail
+          APP="DrumAI Studio.app"
+          mkdir -p "$APP/Contents/MacOS" \
+            "$APP/Contents/Resources/backend" \
+            "$APP/Contents/Resources/frontend"
+          cp packaging/Info.plist "$APP/Contents/Info.plist"
+          cp packaging/launcher.sh "$APP/Contents/MacOS/launcher"
+          chmod +x "$APP/Contents/MacOS/launcher"
+          cp -R packaging-dist/drumai-backend/. "$APP/Contents/Resources/backend/"
+          cp -R frontend/dist/. "$APP/Contents/Resources/frontend/"
+          cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
+          du -sh "$APP"
+
+      - name: Build engine pack (relocatable Python + ML deps)
+        run: |
+          set -euo pipefail
+          export UV_PYTHON_INSTALL_DIR="$PWD/engine-python"
+          uv python install 3.12
+          PYBIN=$(uv python find 3.12)
+          echo "engine python: $PYBIN"
+          PYDIR=$(cd "$(dirname "$PYBIN")/.." && pwd)
+          echo "engine python dir: $PYDIR"
+          uv pip install --python "$PYBIN" --break-system-packages \
+            ./backend "torch>=2.0,<3.0" "librosa>=0.10,<1.0" demucs
+          uv pip install --python "$PYBIN" --break-system-packages \
+            "git+https://github.com/DrumScript/DrumScript.git"
+          mkdir -p drumai-engine/bin drumai-engine/models
+          cp -R "$PYDIR" drumai-engine/python
+          cp -R backend/app drumai-engine/app
+          cp packaging/mac_app_entry.py drumai-engine/
+          cp rust/drum-transcribe/target/aarch64-apple-darwin/release/drum-transcribe \
+            drumai-engine/bin/
+          DYLIB=$(python -c "import onnxruntime, pathlib; print(next((pathlib.Path(onnxruntime.__file__).parent/'capi').glob('libonnxruntime.*.dylib')))")
+          cp "$DYLIB" drumai-engine/bin/libonnxruntime.dylib
+          cp /tmp/adtof_step400.onnx drumai-engine/models/
+          cp /tmp/adtof_step400_delta.pth drumai-engine/models/
+          cp THIRD_PARTY_NOTICES.md drumai-engine/
+          chmod +x drumai-engine/bin/drum-transcribe
+          # Prune build-time-only weight: torch headers/tests, caches.
+          SP=$(echo drumai-engine/python/lib/python3.12/site-packages)
+          rm -rf "$SP/torch/include" "$SP/torch/test" "$SP/torch/share" 2>/dev/null || true
+          find drumai-engine -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null || true
+          find drumai-engine \( -name "*.a" -o -name "*.pyc" \) -delete
+          find drumai-engine \( -name "*.so" -o -name "*.dylib" \) -exec strip -x {} + 2>/dev/null || true
+          du -sh drumai-engine "$SP/torch" "$SP/llvmlite" "$SP/scipy" 2>/dev/null || true
+          drumai-engine/python/bin/python3 -c \
+            "import torch, demucs, drumscript, librosa; print('engine imports ok', torch.__version__)"
+
+      - name: "Smoke 1: app alone serves UI, engine missing"
+        run: |
+          set -euo pipefail
+          export DRUMAI_NO_BROWSER=1
+          mv drumai-engine /tmp/drumai-engine-held
+          "DrumAI Studio.app/Contents/MacOS/launcher" > /tmp/app-smoke1.log 2>&1 &
+          APP_PID=$!
+          ok=""
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8000/api/health > /tmp/health1.json; then ok=1; break; fi
+            sleep 2
+          done
+          cat /tmp/app-smoke1.log
+          test -n "$ok"
+          cat /tmp/health1.json; echo
+          grep -q '"transcription_engine":"not_installed"' /tmp/health1.json
+          curl -sf http://127.0.0.1:8000/ | grep -qi "<div id=\"root\"\|<script"
+          kill $APP_PID; wait $APP_PID 2>/dev/null || true
+          mv /tmp/drumai-engine-held drumai-engine
+          echo "smoke1 OK"
+
+      - name: "Smoke 2: app + engine pack beside it"
+        run: |
+          set -euo pipefail
+          export DRUMAI_NO_BROWSER=1
+          "DrumAI Studio.app/Contents/MacOS/launcher" > /tmp/app-smoke2.log 2>&1 &
+          APP_PID=$!
+          ok=""
+          for i in $(seq 1 90); do
+            if curl -sf http://127.0.0.1:8000/api/health > /tmp/health2.json; then ok=1; break; fi
+            sleep 2
+          done
+          cat /tmp/app-smoke2.log
+          test -n "$ok"
+          cat /tmp/health2.json; echo
+          grep -q '"transcription_engine":"available"' /tmp/health2.json
+          curl -sf http://127.0.0.1:8000/ | grep -qi "<div id=\"root\"\|<script"
+          kill $APP_PID; wait $APP_PID 2>/dev/null || true
+          echo "smoke2 OK"
+
+      - name: Zip both packages and print SHA256
+        run: |
+          set -euo pipefail
+          ditto -c -k --keepParent "DrumAI Studio.app" DrumAI-Studio-mac-arm64.zip
+          ditto -c -k --keepParent drumai-engine drumai-engine-macos-arm64.zip
+          shasum -a 256 DrumAI-Studio-mac-arm64.zip drumai-engine-macos-arm64.zip
+          ls -la DrumAI-Studio-mac-arm64.zip drumai-engine-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DrumAI-Studio-mac-arm64
+          path: DrumAI-Studio-mac-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drumai-engine-macos-arm64
+          path: drumai-engine-macos-arm64.zip
