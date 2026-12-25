@@ -27,10 +27,10 @@ def _synthetic_spec() -> np.ndarray:
     kick_times = [1.0 + 0.5 * i for i in range(12)]
     snare_times = [1.25 + 0.5 * i for i in range(12)]
     for t in kick_times:
-        c = int(round(t * 44100 / 256))
+        c = round(t * 44100 / 256)
         spec[0:6, c : c + 10] = 10.0
     for t in snare_times:
-        c = int(round(t * 44100 / 256))
+        c = round(t * 44100 / 256)
         spec[20:30, c : c + 10] = 10.0
     return spec
 

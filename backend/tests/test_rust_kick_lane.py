@@ -6,8 +6,6 @@ without needing a built drum-transcribe.
 """
 from __future__ import annotations
 
-import json
-import os
 import stat
 from pathlib import Path
 
@@ -101,7 +99,7 @@ def test_rust_path_success_and_manual_preserved(tmp_path, monkeypatch) -> None:
     assert len(manual) == 1 and manual[0].source == "manual"
     assert [e.time_seconds for e in merged.suppressed_events] == [1.5]
     assert merged.suppressed_events[0].verifier_score == 0.2
-    kept_model = [e for e in merged.events if e.time_seconds == 1.0][0]
+    kept_model = next(e for e in merged.events if e.time_seconds == 1.0)
     assert kept_model.verifier_score == 1.9 and kept_model.confidence == 0.99
 
 
