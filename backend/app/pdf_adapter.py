@@ -5,18 +5,18 @@ from io import BytesIO
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
 from .drum_events import DrumInstrument, DrumPerformance, TempoChange
 from .musicxml_adapter import performance_to_musicxml
 
-PAGE_W, PAGE_H = landscape(A4)
+PAGE_W, PAGE_H = A4  # portrait, matching standard drum-score print layout
 LEFT, RIGHT = 38.0, 38.0
 SYSTEM_HEIGHT = 154.0
 MEASURE_GAP = 5.0
 MEASURES_PER_SYSTEM = 4
-SYSTEMS_PER_PAGE = 3
+SYSTEMS_PER_PAGE = 6
 STAFF_SPACING = 8.0
 INSTRUMENT_Y = {
     DrumInstrument.CRASH: 4,
@@ -179,16 +179,22 @@ def _verovio_options(measure_count: int, measures_per_system: int) -> dict:
     """
     options: dict = {
         "inputFrom": "xml",
-        "pageWidth": 2970,
-        "pageHeight": 2100,
-        # Short drum arrangements often contain only one percussion staff.
-        # The default 100% scale leaves that single system very small on A4.
-        # Use a larger engraving scale for a readable single-system score.
-        # Vertical justification spreads sparse systems over the full page and
-        # creates large empty regions, so leave system placement natural.
-        "scale": 180,
-        "unit": 12,
+        # Portrait A4 at Verovio's 10 units/mm: 2100 x 2970.
+        "pageWidth": 2100,
+        "pageHeight": 2970,
+        # Engraving size matching standard printed drum scores: about
+        # eleven 4-bar systems per portrait page. Vertical justification
+        # spreads sparse systems over the full page and creates large empty
+        # regions, so leave system placement natural.
+        "scale": 100,
+        "unit": 9,
         "justifyVertically": False,
+        "header": "none",
+        "footer": "none",
+        "pageMarginTop": 170,
+        "pageMarginBottom": 80,
+        "pageMarginLeft": 60,
+        "pageMarginRight": 60,
         "breaks": "line" if measure_count > measures_per_system else "auto",
     }
     if measure_count <= measures_per_system:
@@ -217,6 +223,10 @@ def _prepare_print_score(
     # Explicit MusicXML system breaks keep each printed line to four or five bars.
     _apply_system_breaks(score_root, measures_per_system)
     _strip_redundant_time_signatures(score_root)
+    # Printed drum scores carry no instrument label on the staff.
+    for tag in ("part-name", "part-abbreviation"):
+        for element in score_root.findall(f".//{tag}"):
+            element.text = ""
     for metronome in score_root.findall(".//metronome"):
         direction_type = next(
             (parent for parent in score_root.iter() if metronome in list(parent)),
@@ -226,7 +236,7 @@ def _prepare_print_score(
             continue
         per_minute = metronome.findtext("per-minute", "120")
         direction_type.remove(metronome)
-        ET.SubElement(direction_type, "words").text = f"Tempo: {_format_tempo_text(per_minute)} BPM"
+        ET.SubElement(direction_type, "words").text = f"\u2669 = {_format_tempo_text(per_minute)}"
     return score_root
 
 
@@ -237,6 +247,22 @@ def _format_tempo_text(value: float | str) -> str:
     except (TypeError, ValueError):
         return str(value)
     return text.rstrip("0").rstrip(".")
+
+
+def _overlay_page(title: str, page_number: int, page_count: int):
+    """Title on page 1, page number on later pages (print-score convention)."""
+    from pypdf import PdfReader
+
+    buffer = BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=A4)
+    if page_number == 1 and title:
+        pdf.setFont("Times-Roman", 20)
+        pdf.drawCentredString(PAGE_W / 2, PAGE_H - 52, title[:90])
+    elif page_count > 1:
+        pdf.setFont("Times-Roman", 11)
+        pdf.drawString(42, PAGE_H - 40, str(page_number))
+    pdf.save()
+    return PdfReader(BytesIO(buffer.getvalue())).pages[0]
 
 
 def _render_with_verovio(
@@ -269,13 +295,14 @@ def _render_with_verovio(
         svg = toolkit.renderToSVG(page_number)
         if not svg:
             raise ValueError(f"Verovio failed to render score page {page_number}.")
-        # Normalize SVG pixels to landscape A4 PDF points at CairoSVG 96 DPI.
+        # Normalize SVG pixels to portrait A4 PDF points at CairoSVG 96 DPI.
         page_pdf = cairosvg.svg2pdf(
             bytestring=svg.encode("utf-8"),
             output_width=PAGE_W * 96.0 / 72.0,
             output_height=PAGE_H * 96.0 / 72.0,
         )
-        writer.append_pages_from_reader(PdfReader(BytesIO(page_pdf)))
+        page = writer.add_page(PdfReader(BytesIO(page_pdf)).pages[0])
+        page.merge_page(_overlay_page(title, page_number, page_count))
     writer.add_metadata({"/Title": title, "/Author": "DrumAI Studio"})
     output = BytesIO()
     writer.write(output)
@@ -288,7 +315,7 @@ def _render_fallback_pdf(
 ) -> bytes:
     """Render a dependency-light emergency score if the engraving stack is absent."""
     buffer = BytesIO()
-    pdf = canvas.Canvas(buffer, pagesize=landscape(A4), pageCompression=1)
+    pdf = canvas.Canvas(buffer, pagesize=A4, pageCompression=1)
     pdf.setTitle(title)
     pdf.setAuthor("DrumAI Studio")
     if measures_per_system not in {4, 5}:
