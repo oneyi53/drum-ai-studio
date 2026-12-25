@@ -31,7 +31,11 @@ See [docs/P0_AUDIT.md](docs/P0_AUDIT.md) before adding or redistributing upstrea
 - [Demucs](https://github.com/facebookresearch/demucs) is MIT-licensed according to its upstream license file. Model weights and third-party assets still require separate license review.
 - [akaihola/drum-transcribe](https://github.com/akaihola/drum-transcribe) is currently treated as architecture reference only: no root LICENSE was found during the initial audit, and its README describes it as a prototype not intended for production use. Do not copy or redistribute its source unless licensing is clarified.
 
-No upstream source code or model weights are bundled in this scaffold.
+No upstream source code is bundled in this scaffold. Model weights are not
+bundled either: the ADTOF kick-lane base weights are downloaded from upstream
+on first run (`backend/scripts/fetch_adtof_weights.py`); only this project's
+fine-tune delta ships in `backend/models/` under CC BY-NC-SA 4.0 (see
+THIRD_PARTY_NOTICES.md).
 
 ## Requirements
 
