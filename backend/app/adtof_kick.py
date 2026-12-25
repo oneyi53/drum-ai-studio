@@ -250,7 +250,7 @@ def predict_kick(
         result.onsets[name] = times
         if class_index == KICK_CLASS_INDEX:
             result.kicks = [
-                (t, float(probs[min(max(int(round(t * FPS)), 0), len(probs) - 1), class_index]))
+                (t, float(probs[min(max(round(t * FPS), 0), len(probs) - 1), class_index]))
                 for t in times
             ]
     return result

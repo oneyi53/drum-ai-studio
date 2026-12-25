@@ -83,7 +83,7 @@ def stem_spectrogram(stem_path: Path | str):
 def _patch(spec, time_seconds: float):
     import numpy as np
 
-    center = int(round(time_seconds * SR / HOP))
+    center = round(time_seconds * SR / HOP)
     lo, hi = center - PRE_FRAMES, center + POST_FRAMES
     if lo - BG_FRAMES < 0 or hi > spec.shape[1]:
         return None
@@ -127,7 +127,7 @@ def _ranks(values: list[float]) -> list[float]:
 
 def keep_count(probs: list[float]) -> int:
     """Frozen K rule: round(sum(prob**2.2) * 1.1)."""
-    return int(round(sum(p**K_GAMMA for p in probs) * K_MULTIPLIER))
+    return round(sum(p**K_GAMMA for p in probs) * K_MULTIPLIER)
 
 
 def verify_from_spec(

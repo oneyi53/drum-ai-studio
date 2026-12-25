@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -526,6 +527,7 @@ def _run_rust_kick_lane(
                 capture_output=True,
                 text=True,
                 timeout=RUST_KICK_TIMEOUT_SECONDS,
+                check=False,
             )
         except subprocess.TimeoutExpired:
             raise _RustKickUnavailable(
@@ -555,7 +557,7 @@ def _run_rust_kick_lane(
                 raise _RustKickUnavailable(
                     f"invalid output JSON: bad {field} entry {item!r}"
                 ) from exc
-            if t < 0 or t != t or prob != prob or score != score:
+            if t < 0 or not (math.isfinite(t) and math.isfinite(prob) and math.isfinite(score)):
                 raise _RustKickUnavailable(
                     f"invalid output JSON: non-finite {field} entry {item!r}"
                 )
