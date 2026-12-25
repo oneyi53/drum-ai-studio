@@ -10,6 +10,7 @@ Failure there is non-fatal: the Rust kick-lane is the primary path.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import threading
 import urllib.request
@@ -59,8 +60,29 @@ def ensure_adtof_weights() -> None:
         print(f"ADTOF weights setup skipped: {exc}")
 
 
+def log_versions() -> None:
+    """Print app/engine versions (packaging/version.json is the source).
+
+    The launcher injects DRUMAI_APP_VERSION / DRUMAI_ENGINE_VERSION;
+    when running from the engine pack, engine-version.json sits next
+    to this file and is used as a cross-check/fallback.
+    """
+    app_v = os.getenv("DRUMAI_APP_VERSION", "unknown")
+    engine_v = os.getenv("DRUMAI_ENGINE_VERSION", "")
+    if not engine_v:
+        vf = Path(__file__).with_name("engine-version.json")
+        if vf.is_file():
+            try:
+                engine_v = json.loads(vf.read_text()).get("engine_version", "")
+            except Exception:  # noqa: BLE001
+                engine_v = ""
+    mode = f"engine v{engine_v}" if engine_v else "no-engine mode"
+    print(f"DrumAI Studio app v{app_v}, {mode}", flush=True)
+
+
 def main() -> None:
     port = int(os.getenv("DRUMAI_PORT", "8000"))
+    log_versions()
     ensure_adtof_weights()
     if os.getenv("DRUMAI_NO_BROWSER") != "1":
         threading.Timer(1.5, webbrowser.open, args=(f"http://127.0.0.1:{port}/",)).start()
