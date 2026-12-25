@@ -28,3 +28,8 @@ dist/
 *.mp3
 *.wav
 *.flac
+
+
+# First-run downloaded ADTOF weights (route B; delta is tracked)
+backend/models/adtof_base_weights.pth
+backend/models/adtof_step400.pth
