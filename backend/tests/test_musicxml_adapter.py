@@ -262,11 +262,13 @@ def test_tied_score_renders_with_verovio():
 
 
 def test_eighth_notes_beam_within_one_beat_group():
+    # Standard drum-score beaming: one beam per quarter beat in 4/4,
+    # so four eighths form two beam pairs, not one half-measure beam.
     root = ET.fromstring(performance_to_musicxml(_hat_performance([0, 0.25, 0.5, 0.75, 1.0])))
     assert _voice_notes(root, "1") == [
         ("eighth", False, [("1", "begin")]),
-        ("eighth", False, [("1", "continue")]),
-        ("eighth", False, [("1", "continue")]),
+        ("eighth", False, [("1", "end")]),
+        ("eighth", False, [("1", "begin")]),
         ("eighth", False, [("1", "end")]),
         ("quarter", False, []),
     ]
@@ -290,8 +292,8 @@ def test_beam_does_not_cross_rest():
         ("eighth", False, [("1", "end")]),
         ("quarter", False, []),
         ("eighth", True, []),
+        ("eighth", False, []),
         ("eighth", False, [("1", "begin")]),
-        ("eighth", False, [("1", "continue")]),
         ("eighth", False, [("1", "end")]),
     ]
 
