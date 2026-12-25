@@ -12,11 +12,11 @@ from app.drum_events import DrumEvent, DrumInstrument, DrumPerformance, TempoCha
 from app.pdf_adapter import _render_fallback_pdf
 
 
-def _assert_landscape_a4(reader: PdfReader) -> None:
+def _assert_portrait_a4(reader: PdfReader) -> None:
     # PDF dimensions are points (1/72 inch). Allow a small rounding tolerance.
     for page in reader.pages:
-        assert abs(float(page.mediabox.width) - 841.89) < 1.0
-        assert abs(float(page.mediabox.height) - 595.28) < 1.0
+        assert abs(float(page.mediabox.width) - 595.28) < 1.0
+        assert abs(float(page.mediabox.height) - 841.89) < 1.0
 
 
 def _groove_performance(bars: int) -> DrumPerformance:
@@ -99,7 +99,7 @@ def test_fallback_pdf_keeps_system_labels_and_meter_outside_staff_header():
     )
     reader = PdfReader(BytesIO(_render_fallback_pdf(performance, 'PDF layout regression')))
     assert len(reader.pages) == 1
-    _assert_landscape_a4(reader)
+    _assert_portrait_a4(reader)
     text = reader.pages[0].extract_text()
     assert 'System 1' in text
     assert '4/4' in text
@@ -120,11 +120,11 @@ def test_fallback_pdf_starts_new_system_with_its_own_label_and_meter():
     text = '\\n'.join(page.extract_text() for page in reader.pages)
     assert 'System 1' in text
     assert 'System 2' in text
-    _assert_landscape_a4(reader)
+    _assert_portrait_a4(reader)
     assert text.count('4/4') == text.count('System ') + len(reader.pages)
 
 
-def test_verovio_pdf_pages_use_landscape_a4_dimensions():
+def test_verovio_pdf_pages_use_portrait_a4_dimensions():
     performance = DrumPerformance(
         duration_seconds=4,
         tempo_map=[TempoChange(time_seconds=0, bpm=120, numerator=4, denominator=4)],
@@ -137,7 +137,7 @@ def test_verovio_pdf_pages_use_landscape_a4_dimensions():
     pdf_bytes = pdf_adapter._render_with_verovio(performance, 'Verovio A4 check')
     reader = PdfReader(BytesIO(pdf_bytes))
     assert len(reader.pages) >= 1
-    _assert_landscape_a4(reader)
+    _assert_portrait_a4(reader)
 
 
 def test_pdf_export_falls_back_when_verovio_font_resources_are_unavailable(monkeypatch):
@@ -274,10 +274,10 @@ def test_prepare_print_score_rounds_tempo_text_to_one_decimal():
     )
     score_root = pdf_adapter._prepare_print_score(performance, 4)
     words = [element.text for element in score_root.findall(".//words")]
-    assert "Tempo: 60.1 BPM" in words
+    assert "\u2669 = 60.1" in words
     assert not any("60.0927" in (text or "") for text in words)
 
     integer_tempo = _groove_performance(1)
     score_root = pdf_adapter._prepare_print_score(integer_tempo, 4)
     words = [element.text for element in score_root.findall(".//words")]
-    assert "Tempo: 120 BPM" in words
+    assert "\u2669 = 120" in words
