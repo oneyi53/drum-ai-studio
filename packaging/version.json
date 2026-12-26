@@ -1,1 +1,6 @@
-{"app_version":"0.2.0","engine_version":"1.0.0","max_engine":"1.999.999","min_engine":"1.0.0"}
+{
+  "app_version": "0.2.1",
+  "engine_version": "1.0.1",
+  "max_engine": "1.999.999",
+  "min_engine": "1.0.0"
+}
