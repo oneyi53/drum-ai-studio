@@ -266,11 +266,37 @@ def _overlay_page(title: str, page_number: int, page_count: int):
     return PdfReader(BytesIO(buffer.getvalue())).pages[0]
 
 
+def _svg_page_pdf_resvg(svg: str) -> bytes:
+    """Render one Verovio SVG page to an A4 PDF page via resvg-py (300 dpi)."""
+    import resvg_py
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas
+
+    png = resvg_py.svg_to_bytes(
+        svg_string=svg, width=2480, background="#ffffff"
+    )
+    buffer = BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=(PAGE_W, PAGE_H))
+    pdf.drawImage(ImageReader(BytesIO(png)), 0, 0, width=PAGE_W, height=PAGE_H)
+    pdf.showPage()
+    pdf.save()
+    return buffer.getvalue()
+
+
 def _render_with_verovio(
     performance: DrumPerformance, title: str, measures_per_system: int = MEASURES_PER_SYSTEM
 ) -> bytes:
-    """Engrave MusicXML with Verovio and convert its vector SVG pages to PDF."""
-    import cairosvg
+    """Engrave MusicXML with Verovio and convert its SVG pages to PDF.
+
+    CairoSVG gives vector PDF where native Cairo exists; on macOS without
+    Homebrew Cairo its import raises OSError, so fall back to resvg-py
+    (self-contained wheel) rendering 300-dpi pages instead of dropping to
+    the low-fidelity ReportLab fallback.
+    """
+    try:
+        import cairosvg
+    except (ImportError, OSError):
+        cairosvg = None
     import verovio
     from pypdf import PdfReader, PdfWriter
 
@@ -296,12 +322,15 @@ def _render_with_verovio(
         svg = toolkit.renderToSVG(page_number)
         if not svg:
             raise ValueError(f"Verovio failed to render score page {page_number}.")
-        # Normalize SVG pixels to portrait A4 PDF points at CairoSVG 96 DPI.
-        page_pdf = cairosvg.svg2pdf(
-            bytestring=svg.encode("utf-8"),
-            output_width=PAGE_W * 96.0 / 72.0,
-            output_height=PAGE_H * 96.0 / 72.0,
-        )
+        if cairosvg is not None:
+            # Normalize SVG pixels to portrait A4 PDF points at CairoSVG 96 DPI.
+            page_pdf = cairosvg.svg2pdf(
+                bytestring=svg.encode("utf-8"),
+                output_width=PAGE_W * 96.0 / 72.0,
+                output_height=PAGE_H * 96.0 / 72.0,
+            )
+        else:
+            page_pdf = _svg_page_pdf_resvg(svg)
         page = writer.add_page(PdfReader(BytesIO(page_pdf)).pages[0])
         page.merge_page(_overlay_page(title, page_number, page_count))
     writer.add_metadata({"/Title": title, "/Author": "DrumAI Studio"})
