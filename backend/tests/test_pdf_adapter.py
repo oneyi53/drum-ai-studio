@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 import re
 from io import BytesIO
 from pathlib import Path
@@ -146,7 +148,8 @@ def test_pdf_export_falls_back_when_verovio_font_resources_are_unavailable(monke
         raise ValueError('Verovio font resources are unavailable')
     monkeypatch.setattr(pdf_adapter, '_render_with_verovio', unavailable_engraving)
     monkeypatch.setattr(pdf_adapter, '_render_fallback_pdf', lambda *args: b'%PDF-fallback')
-    assert pdf_adapter.performance_to_pdf(performance) == b'%PDF-fallback'
+    with pytest.raises(RuntimeError, match='PDF engraving failed'):
+        pdf_adapter.performance_to_pdf(performance)
 
 
 def test_pdf_export_falls_back_when_native_cairo_library_is_missing(monkeypatch):
@@ -158,7 +161,8 @@ def test_pdf_export_falls_back_when_native_cairo_library_is_missing(monkeypatch)
         raise OSError('no library called "cairo" was found')
     monkeypatch.setattr(pdf_adapter, '_render_with_verovio', missing_native_cairo)
     monkeypatch.setattr(pdf_adapter, '_render_fallback_pdf', lambda *args: b'%PDF-fallback')
-    assert pdf_adapter.performance_to_pdf(performance) == b'%PDF-fallback'
+    with pytest.raises(RuntimeError, match='PDF engraving failed'):
+        pdf_adapter.performance_to_pdf(performance)
 
 
 
