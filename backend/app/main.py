@@ -110,6 +110,7 @@ class HealthResponse(BaseModel):
     status: str
     service: str
     transcription_engine: str
+    pdf_engraving: str = "unknown"
 
 
 class EventCreateRequest(BaseModel):
@@ -251,10 +252,18 @@ def health() -> HealthResponse:
         engine_installed = importlib.util.find_spec("drumscript") is not None
     except (ImportError, ValueError):
         engine_installed = False
+    try:
+        import resvg_py  # noqa: F401
+        import verovio  # noqa: F401
+
+        engraving = "available"
+    except Exception as exc:  # noqa: BLE001 - diagnostic surface
+        engraving = f"unavailable: {type(exc).__name__}: {exc}"
     return HealthResponse(
         status="ok",
         service="drumai-studio-api",
         transcription_engine="available" if engine_installed else "not_installed",
+        pdf_engraving=engraving,
     )
 
 
@@ -1139,6 +1148,8 @@ def download_project_pdf(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     return Response(
         content=pdf,
         media_type="application/pdf",
@@ -1373,14 +1384,3 @@ def download_project_midi(
         media_type="audio/midi",
         headers={"Content-Disposition": f'attachment; filename="{project_id}-{suffix}.mid"'},
     )
-
-
-# Packaged-app mode: serve the built frontend from the same origin when
-# DRUMAI_FRONTEND_DIST points at a Vite dist directory. Mounted last so
-# every /api route registered above takes precedence; unset in dev, where
-# Vite serves the frontend on its own port.
-_frontend_dist = os.getenv("DRUMAI_FRONTEND_DIST", "")
-if _frontend_dist and Path(_frontend_dist).is_dir():
-    from fastapi.staticfiles import StaticFiles
-
-    app.mount("/", StaticFiles(directory=_frontend_dist, html=True), name="frontend")

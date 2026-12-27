@@ -428,16 +428,8 @@ def performance_to_pdf(
     performance_to_musicxml(performance)
     try:
         return _render_with_verovio(performance, title, measures_per_system)
-    except ImportError as exc:
-        missing = exc.name or "engraving dependency"
-        if missing not in {"verovio", "cairosvg", "pypdf"}:
-            raise
-        return _render_fallback_pdf(performance, title, measures_per_system)
-    except (ValueError, RuntimeError, OSError):
-        # Verovio can be installed while its SMuFL font resources are absent
-        # from a minimal container, and CairoSVG can be installed while its
-        # native Cairo library is missing (macOS without `brew install cairo`:
-        # `import cairosvg` then raises OSError, not ImportError). Either way
-        # the engraving stack is unusable, so keep exports working through
-        # the fallback instead of failing the download.
-        return _render_fallback_pdf(performance, title, measures_per_system)
+    except Exception as exc:
+        # Never silently drop to the low-fidelity fallback: an ugly
+        # score with no explanation is worse than an honest error
+        # naming the exact engraving failure.
+        raise RuntimeError(f"PDF engraving failed: {type(exc).__name__}: {exc}") from exc
