@@ -145,6 +145,12 @@ jobs:
             "$APP/Contents/Resources/frontend"
           cp packaging/Info.plist "$APP/Contents/Info.plist"
           cp packaging/version.json "$APP/Contents/Resources/version.json"
+          mkdir -p /tmp/AppIcon.iconset
+          for sz in 16 32 128 256 512; do
+            sips -z $sz $sz packaging/icon.png --out /tmp/AppIcon.iconset/icon_${sz}x${sz}.png >/dev/null
+            sips -z $((sz*2)) $((sz*2)) packaging/icon.png --out /tmp/AppIcon.iconset/icon_${sz}x${sz}@2x.png >/dev/null
+          done
+          iconutil -c icns /tmp/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$APP/Contents/Info.plist"
           cp packaging/launcher.sh "$APP/Contents/MacOS/launcher"
