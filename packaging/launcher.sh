@@ -31,6 +31,13 @@ export DRUMAI_ADTOF_WEIGHTS="$SUPPORT/models/adtof_step400.pth"
 # inherit the shell PATH, so add the usual locations explicitly.
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
+# Kill a stale backend from a previous launch: it would keep serving
+# old code on port 8000 while the new app silently connects to it.
+if curl -sf --max-time 2 http://127.0.0.1:8000/api/health 2>/dev/null | grep -q drumai-studio-api; then
+  for pid in $(lsof -ti tcp:8000 2>/dev/null); do kill "$pid" 2>/dev/null || true; done
+  sleep 1
+fi
+
 # --- version helpers (pure bash, no python dependency) -------------
 # json_get <file> <key>: print string value or empty.
 json_get() {
