@@ -351,48 +351,46 @@ def _eq_fake_engine(transcribe, stem_path: Path, calls: dict):
     )
 
 
-def test_engine_adapter_default_config_applies_eq_to_drums_stem(tmp_path, monkeypatch):
-    """Phase 1 reorder: the EQ goes on the separated drums stem, never on
-    the mix — Demucs sees the raw source, transcribe sees drums-eq.wav."""
-    seen = {}
+def test_engine_adapter_default_config_raw_primary_eq_only_on_kick_failure(tmp_path, monkeypatch):
+    """A v1.1: primary transcribe eats the RAW stem; the EQ path runs
+    only after a technical kick-lane failure, on the drums stem."""
+    seen = {"transcribe_inputs": []}
 
     def fake_transcribe(audio_path, **kwargs):
-        seen["audio_path"] = audio_path
+        seen["transcribe_inputs"].append(Path(audio_path).name)
         seen["lfer_min"] = fake.KICK_LFER_MIN
-        wav_path = Path(audio_path)
-        assert wav_path.name == "drums-eq.wav"
-        assert wav_path.is_file()
-        from scipy.io import wavfile
-
-        rate, data = wavfile.read(str(wav_path))
-        assert rate == 44100
-        assert data.size > 0
-        midi_path = wav_path.with_suffix(".mid")
+        midi_path = Path(audio_path).with_suffix(".mid")
         _write_percussion_midi(midi_path)
         return {"midi_path": str(midi_path)}
 
     fake = _eq_fake_engine(fake_transcribe, tmp_path / "drums.wav", seen)
 
     def fake_load_audio(path, sr=None):
-        seen["load_audio_called"] = True
         seen["load_audio_path"] = path
         return _sine_signal(60.0, seconds=0.5), 44100
 
     _eq_import_dispatcher(monkeypatch, fake, fake_load_audio)
     monkeypatch.setattr(engine_adapter, "audio_duration_seconds", lambda path: 4.0)
+    monkeypatch.setattr(
+        engine_adapter,
+        "apply_adtof_kick_lane",
+        lambda perf, mix, stem: perf.model_copy(
+            update={"verifier_status": "fallback: weights missing"}
+        ),
+    )
 
     source = tmp_path / "source.wav"
     source.write_bytes(b"fake audio")
-    engine_adapter.DrumScriptEngine().analyze(source, tmp_path / "output")
+    performance, _ = engine_adapter.DrumScriptEngine().analyze(
+        source, tmp_path / "output"
+    )
 
-    assert seen["load_audio_called"] is True
-    # The EQ loaded the drums stem (not the mix).
+    # Raw stem first, EQ'd stem only for the fallback re-run.
+    assert seen["transcribe_inputs"] == ["drums.wav", "drums-eq.wav"]
     assert Path(seen["load_audio_path"]).name == "drums.wav"
-    # Demucs separated the raw source (not an EQ'd file).
     assert Path(seen["stem_input"]).name == "source.wav"
-    assert seen["stem_output_dir"] is not None
     assert seen["lfer_min"] == 0.10
-    assert Path(seen["audio_path"]).name == "drums-eq.wav"
+    assert performance.verifier_status.startswith("eq_fallback:")
 
 
 def test_engine_adapter_eq_disabled_transcribes_unmodified_drums_stem(tmp_path, monkeypatch):
@@ -426,46 +424,43 @@ def test_engine_adapter_eq_disabled_transcribes_unmodified_drums_stem(tmp_path, 
     assert Path(seen["stem_input"]).name == "source.wav"
 
 
-def test_engine_adapter_eq_fails_closed_when_loader_missing(tmp_path, monkeypatch):
-    def never_transcribe(*args, **kwargs):
-        raise AssertionError("transcribe must not run when EQ preparation fails")
+def test_engine_adapter_eq_fallback_failure_keeps_raw_result(tmp_path, monkeypatch):
+    """A v1.1: EQ preparation failure during fallback must not lose the
+    raw-stem analysis; status records eq_fallback_failed."""
+    seen = {"transcribe_inputs": []}
+
+    def fake_transcribe(audio_path, **kwargs):
+        seen["transcribe_inputs"].append(Path(audio_path).name)
+        midi_path = Path(audio_path).with_suffix(".mid")
+        _write_percussion_midi(midi_path)
+        return {"midi_path": str(midi_path)}
 
     _eq_import_dispatcher(
         monkeypatch,
-        _eq_fake_engine(never_transcribe, tmp_path / "drums.wav", {}),
+        _eq_fake_engine(fake_transcribe, tmp_path / "drums.wav", seen),
         lambda *args, **kwargs: None,
         fail_names={"drumscript.audio_processor.audio_loader"},
     )
-    monkeypatch.setattr(engine_adapter, "audio_duration_seconds", lambda path: 1.0)
-    source = tmp_path / "source.wav"
-    source.write_bytes(b"audio")
-
-    with pytest.raises(engine_adapter.EngineUnavailableError, match="drumscript"):
-        engine_adapter.DrumScriptEngine().analyze(source, tmp_path / "out")
-
-
-def test_engine_adapter_eq_fails_closed_when_scipy_missing(tmp_path, monkeypatch):
-    def never_transcribe(*args, **kwargs):
-        raise AssertionError("transcribe must not run when EQ preparation fails")
-
-    def fake_load_audio(path, sr=None):
-        return _sine_signal(60.0, seconds=0.5), 44100
-
-    _eq_import_dispatcher(
-        monkeypatch,
-        _eq_fake_engine(never_transcribe, tmp_path / "drums.wav", {}),
-        fake_load_audio,
-        fail_names={"scipy.signal"},
+    monkeypatch.setattr(engine_adapter, "audio_duration_seconds", lambda path: 4.0)
+    monkeypatch.setattr(
+        engine_adapter,
+        "apply_adtof_kick_lane",
+        lambda perf, mix, stem: perf.model_copy(
+            update={"verifier_status": "fallback: weights missing"}
+        ),
     )
-    monkeypatch.setattr(engine_adapter, "audio_duration_seconds", lambda path: 1.0)
     source = tmp_path / "source.wav"
     source.write_bytes(b"audio")
 
-    with pytest.raises(engine_adapter.EngineUnavailableError, match="scipy"):
-        engine_adapter.DrumScriptEngine().analyze(source, tmp_path / "out")
+    performance, _ = engine_adapter.DrumScriptEngine().analyze(
+        source, tmp_path / "out"
+    )
+    assert seen["transcribe_inputs"] == ["drums.wav"]
+    assert "eq_fallback_failed" in performance.verifier_status
+    assert performance.events
 
 
-def test_kick_config_eq_preprocessing_defaults_on_and_restores_stock():
+def test_kick_config_eq_fallback_defaults_on_and_restores_stock():
     assert KickClassificationConfig().eq_preprocessing is True
     assert KickClassificationConfig(eq_preprocessing=False).eq_preprocessing is False
     stock = KickClassificationConfig(lfer_min=0.32, eq_preprocessing=False)
@@ -704,3 +699,143 @@ def test_engine_adapter_adds_no_kicks_from_bass_channel(tmp_path, monkeypatch):
         e.time_seconds for e in performance.events if e.instrument is DrumInstrument.KICK
     )
     assert kicks == [0.5, 1.5]
+
+
+# --- Dual-path fix A v1.1: EQ fallback trigger + non-kick invariant ---
+
+
+def _run_analyze_with_kick_status(tmp_path, monkeypatch, status, eq=True):
+    """Fake engine: raw stem MIDI has kick+snare, EQ stem MIDI kick only
+    at a different time; kick lane stubbed to ``status``."""
+    calls = {"transcribe": []}
+
+    def fake_transcribe(audio_path, **kwargs):
+        calls["transcribe"].append(Path(audio_path).name)
+        midi_path = Path(audio_path).with_suffix(".mid")
+        if Path(audio_path).name == "drums-eq.wav":
+            _write_midi_with_notes(midi_path, [(0.5, 36, 90), (1.5, 36, 90)])
+        else:
+            _write_midi_with_notes(
+                midi_path, [(0.25, 36, 90), (0.75, 38, 95), (1.25, 42, 80)]
+            )
+        return {"midi_path": str(midi_path)}
+
+    monkeypatch.setattr(
+        engine_adapter.importlib,
+        "import_module",
+        lambda name: _fake_engine_namespace(
+            fake_transcribe, tmp_path / "drums.wav", {}
+        ),
+    )
+    monkeypatch.setattr(engine_adapter, "audio_duration_seconds", lambda path: 4.0)
+    monkeypatch.setattr(
+        engine_adapter,
+        "_prepare_eq_audio",
+        lambda stem, work_dir: _write_eq_stub(work_dir),
+    )
+    monkeypatch.setattr(
+        engine_adapter,
+        "apply_adtof_kick_lane",
+        lambda perf, mix, stem: perf.model_copy(
+            update={"verifier_status": status}
+        ),
+    )
+    source = tmp_path / "source.wav"
+    source.write_bytes(b"fake audio")
+    engine = engine_adapter.DrumScriptEngine(
+        kick_config=KickClassificationConfig(eq_preprocessing=eq)
+    )
+    performance, _ = engine.analyze(source, tmp_path / "output")
+    return performance, calls
+
+
+def _write_eq_stub(work_dir: Path) -> Path:
+    path = Path(work_dir) / "drums-eq.wav"
+    path.write_bytes(b"eq stem")
+    return path
+
+
+def test_eq_fallback_triggers_on_technical_failure_whole_set(tmp_path, monkeypatch):
+    performance, calls = _run_analyze_with_kick_status(
+        tmp_path, monkeypatch, "fallback: weights missing"
+    )
+    assert calls["transcribe"] == ["drums.wav", "drums-eq.wav"]
+    assert performance.verifier_status.startswith("eq_fallback:")
+    kicks = [e.time_seconds for e in performance.events
+             if e.instrument is DrumInstrument.KICK]
+    assert kicks == [0.5, 1.5]  # EQ whole set, raw 0.25 gone
+    non_kick = [(e.time_seconds, e.instrument) for e in performance.events
+                if e.instrument is not DrumInstrument.KICK]
+    assert non_kick == [
+        (0.75, DrumInstrument.SNARE),
+        (1.25, DrumInstrument.CLOSED_HIHAT),
+    ]  # identical to raw path
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "applied: kept 3 kicks",          # normal lane
+        "rust: applied: kept 1 kicks",    # low count never triggers
+        "fallback: skipped: insufficient donors",  # data condition
+    ],
+)
+def test_eq_fallback_never_triggers_without_technical_failure(
+    tmp_path, monkeypatch, status
+):
+    performance, calls = _run_analyze_with_kick_status(
+        tmp_path, monkeypatch, status
+    )
+    assert calls["transcribe"] == ["drums.wav"]
+    assert performance.verifier_status == status
+
+
+def test_eq_fallback_disabled_by_config(tmp_path, monkeypatch):
+    performance, calls = _run_analyze_with_kick_status(
+        tmp_path, monkeypatch, "fallback: timeout", eq=False
+    )
+    assert calls["transcribe"] == ["drums.wav"]
+    assert performance.verifier_status == "fallback: timeout"
+
+
+def test_replace_kicks_whole_set_non_kick_invariant_and_manual():
+    from app.drum_events import TempoChange
+
+    def ev(t, inst, **kw):
+        return DrumEvent(time_seconds=t, instrument=inst, **kw)
+
+    raw = DrumPerformance(
+        duration_seconds=4.0,
+        tempo_map=[TempoChange(time_seconds=0, bpm=120)],
+        events=[
+            ev(0.25, DrumInstrument.KICK),
+            ev(0.5, DrumInstrument.KICK, manually_corrected=True),
+            ev(0.75, DrumInstrument.SNARE),
+        ],
+    )
+    eq = DrumPerformance(
+        duration_seconds=4.0,
+        tempo_map=[TempoChange(time_seconds=0, bpm=120)],
+        events=[
+            ev(0.5, DrumInstrument.KICK),
+            ev(1.5, DrumInstrument.KICK),
+            ev(0.9, DrumInstrument.SNARE),
+        ],
+    )
+    merged = engine_adapter._replace_kicks_whole_set(raw, eq, reason="fallback: x")
+    assert [(e.time_seconds, e.instrument) for e in merged.events] == [
+        (0.5, DrumInstrument.KICK),   # manual preserved, EQ dup dropped
+        (0.75, DrumInstrument.SNARE),  # raw non-kick identical, EQ snare ignored
+        (1.5, DrumInstrument.KICK),
+    ]
+    assert merged.verifier_status.startswith("eq_fallback:")
+
+
+def test_kick_lane_technical_failure_classification():
+    f = engine_adapter._kick_lane_technical_failure
+    assert f("fallback: weights missing")
+    assert f("fallback: empty kick lane output")
+    assert f("fallback: timed out after 600s; rust note")
+    assert not f("fallback: skipped: insufficient donors")
+    assert not f("applied: kept 0 kicks")
+    assert not f("rust: applied: kept 2 kicks")
