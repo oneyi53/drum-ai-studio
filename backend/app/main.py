@@ -1384,3 +1384,12 @@ def download_project_midi(
         media_type="audio/midi",
         headers={"Content-Disposition": f'attachment; filename="{project_id}-{suffix}.mid"'},
     )
+
+
+# Mac app: serve the built frontend same-origin when the launcher points
+# DRUMAI_FRONTEND_DIST at the bundled dist. Unset in dev (Vite serves UI).
+_frontend_dist = os.environ.get("DRUMAI_FRONTEND_DIST")
+if _frontend_dist and Path(_frontend_dist).is_dir():
+    from fastapi.staticfiles import StaticFiles
+
+    app.mount("/", StaticFiles(directory=_frontend_dist, html=True), name="frontend")
