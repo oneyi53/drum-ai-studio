@@ -20,7 +20,7 @@
  * events in the model and stay editable in the roll/table.
  */
 import React from "react";
-import { BarlineType, Formatter, Renderer, Stave, StaveNote, Voice } from "vexflow";
+import { BarlineType, Beam, Formatter, GhostNote, Renderer, Stave, StaveNote, Voice } from "vexflow";
 
 import {
   SLOTS_PER_BAR,
@@ -91,8 +91,10 @@ type DrumStaffProps = {
   onZoomChange: (zoom: number | null) => void;
 };
 
-const BARS_PER_PAGE = 4;
-const STAVE_HEIGHT = 120;
+const BARS_PER_SYSTEM = 4;
+const SYSTEMS_PER_PAGE = 4;
+const BARS_PER_PAGE = BARS_PER_SYSTEM * SYSTEMS_PER_PAGE;
+const STAVE_HEIGHT = 110;
 const STAVE_TOP = 14;
 const STAVE_X = 12;
 
@@ -255,7 +257,7 @@ export default function DrumStaff({
     const laid = buildStaffBars([...visibleEvents, ...visibleGhosts], pageBars);
     host.innerHTML = "";
     const width = drawWidth;
-    const height = STAVE_TOP + pageBars.length * STAVE_HEIGHT + 8;
+    const height = STAVE_TOP + Math.ceil(pageBars.length / BARS_PER_SYSTEM) * STAVE_HEIGHT + 8;
     const renderer = new Renderer(host, Renderer.Backends.SVG);
     renderer.resize(width, height);
     const context = renderer.getContext();
@@ -265,62 +267,83 @@ export default function DrumStaff({
     const hits: RenderedHit[] = [];
     const barGeometry: BarGeometry[] = [];
     laid.forEach((barNotes, barIndex) => {
-      const y = STAVE_TOP + barIndex * STAVE_HEIGHT;
-      const stave = new Stave(STAVE_X, y, width - STAVE_X * 2);
-      if (barIndex === 0) stave.setClef("percussion");
+      // PDF layout: 4 bars per system, hands stem-up / feet stem-down,
+      // 16ths beamed per beat (4 per group), rests merged.
+      const col = barIndex % BARS_PER_SYSTEM;
+      const row = Math.floor(barIndex / BARS_PER_SYSTEM);
+      const barWidth = (width - STAVE_X * 2) / BARS_PER_SYSTEM;
+      const x = STAVE_X + col * barWidth;
+      const y = STAVE_TOP + row * STAVE_HEIGHT;
+      const stave = new Stave(x, y, barWidth, { spacingBetweenLinesPx: 8 });
+      if (col === 0) stave.setClef("percussion");
       if (safePage === 0 && barIndex === 0) stave.setTimeSignature("4/4");
       if (barIndex === pageBars.length - 1) stave.setEndBarType(BarlineType.END);
       stave.setMeasure(barNotes.bar.number);
       stave.setContext(context).draw();
-      // Keep the StaveNote refs: notehead geometry (getAbsoluteX / getYs)
-      // is only valid after the voice is formatted and drawn.
       const noteRefs: { note: StaveNote; slotIndex: number; hits: { eventId: string; instrument: string }[] }[] = [];
-      const tickables = barNotes.slots.map((slot) => {
-        if (slot.hits.length === 0) {
-          return new StaveNote({
-            keys: ["b/4"],
-            duration: "16r",
-            clef: "percussion",
-          });
-        }
-        const ascending = [...slot.hits].sort(
-          (a, b) =>
-            positionForInstrument(a.instrument).step - positionForInstrument(b.instrument).step,
-        );
-        const allCymbal = ascending.every(
-          (hit) => positionForInstrument(hit.instrument).noteType === "x",
-        );
-        const note = new StaveNote({
-          keys: ascending.map((hit) => positionForInstrument(hit.instrument).key),
-          duration: "16",
-          clef: "percussion",
-          autoStem: true,
-          ...(allCymbal ? { type: "x" as const } : {}),
-        });
-        ascending.forEach((hit, keyIndex) => {
-          if (ghostIds.has(hit.eventId)) {
-            note.setKeyStyle(keyIndex, { fillStyle: "#5b6b85", strokeStyle: "#5b6b85" });
+      const isFoot = (inst: string) => inst === "kick" || inst === "pedal_hihat";
+      const buildVoice = (foot: boolean) => {
+        const tickables: (StaveNote | GhostNote)[] = [];
+        const beamGroups: StaveNote[][] = [];
+        let run: StaveNote[] = [];
+        const flushRun = () => { if (run.length >= 2) beamGroups.push(run); run = []; };
+        let slot = 0;
+        while (slot < 16) {
+          const hits = barNotes.slots[slot].hits.filter((h) => isFoot(h.instrument) === foot);
+          if (hits.length === 0) {
+            flushRun();
+            // merge consecutive empty slots into one rest (aligned lengths)
+            let len = 1;
+            while (slot + len < 16 && barNotes.slots[slot + len].hits.every((h) => isFoot(h.instrument) !== foot)) len++;
+            let remaining = len;
+            let at = slot;
+            while (remaining > 0) {
+              const size = [16, 8, 4, 2, 1].find((n) => n <= remaining && at % n === 0) ?? 1;
+              const dur = { 16: "w", 8: "h", 4: "q", 2: "8", 1: "16" }[size as 1|2|4|8|16];
+              // Feet-voice rests are ghosted: full-size rest glyphs in
+              // both voices collide (PDF engraving shrinks them; VexFlow
+              // cannot), and kick placement stays readable from stems.
+              tickables.push(foot
+                ? new GhostNote(dur)
+                : new StaveNote({ keys: ["b/4"], duration: `${dur}r`, clef: "percussion", stemDirection: 1 }));
+              at += size; remaining -= size;
+            }
+            slot += len;
+            continue;
           }
-        });
-        noteRefs.push({
-          note,
-          slotIndex: slot.index,
-          hits: ascending.map((hit) => ({ eventId: hit.eventId, instrument: hit.instrument })),
-        });
-        return note;
-      });
-      const voice = new Voice({ numBeats: 4, beatValue: 4 })
-        .setStrict(false)
-        .addTickables(tickables);
-      const formatWidth =
-        width - STAVE_X * 2 - (stave.getNoteStartX() - stave.getX()) - 12;
-      new Formatter().joinVoices([voice]).format([voice], Math.max(100, formatWidth));
-      voice.draw(context, stave);
+          const ascending = [...hits].sort((a, b) => positionForInstrument(a.instrument).step - positionForInstrument(b.instrument).step);
+          const allCymbal = ascending.every((h) => positionForInstrument(h.instrument).noteType === "x");
+          const note = new StaveNote({
+            keys: ascending.map((h) => positionForInstrument(h.instrument).key),
+            duration: "16",
+            clef: "percussion",
+            stemDirection: foot ? -1 : 1,
+            ...(allCymbal ? { type: "x" as const } : {}),
+          });
+          ascending.forEach((h, ki) => {
+            if (ghostIds.has(h.eventId)) note.setKeyStyle(ki, { fillStyle: "#5b6b85", strokeStyle: "#5b6b85" });
+          });
+          noteRefs.push({ note, slotIndex: slot, hits: ascending.map((h) => ({ eventId: h.eventId, instrument: h.instrument })) });
+          tickables.push(note);
+          if (slot % 4 === 0) flushRun();
+          run.push(note);
+          if (slot % 4 === 3) flushRun();
+          slot++;
+        }
+        flushRun();
+        const voice = new Voice({ numBeats: 4, beatValue: 4 }).setStrict(false).addTickables(tickables);
+        return { voice, beams: beamGroups.map((g) => new Beam(g)) };
+      };
+      const hands = buildVoice(false);
+      const feet = buildVoice(true);
+      const formatWidth = barWidth - (stave.getNoteStartX() - stave.getX()) - 10;
+      new Formatter().joinVoices([hands.voice, feet.voice]).format([hands.voice, feet.voice], Math.max(60, formatWidth));
+      hands.voice.draw(context, stave);
+      feet.voice.draw(context, stave);
+      [...hands.beams, ...feet.beams].forEach((b) => b.setContext(context).draw());
       for (const ref of noteRefs) {
         const ys = ref.note.getYs();
         ref.hits.forEach((hit, keyIndex) => {
-          // Ghost noteheads are display-only: no hit-testing, so staff
-          // clicks/drags never grab a suppressed event.
           if (ghostIds.has(hit.eventId)) return;
           hits.push({
             eventId: hit.eventId,
