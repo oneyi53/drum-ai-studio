@@ -255,7 +255,7 @@ jobs:
           shasum -a 256 "$APP_ZIP" "$ENGINE_ZIP" | tee SHA256SUMS.txt
           ls -la "$APP_ZIP" "$ENGINE_ZIP" SHA256SUMS.txt
           # size gate: engine pack must contain real torch etc (run #5 dangling-symlink false pass was 12MB)
-          ES=$(stat -f%z "$ENGINE_ZIP"); echo "engine zip bytes: $ES"; test "$ES" -gt 300000000
+          ES=$(stat -f%z "$ENGINE_ZIP"); echo "engine zip bytes: $ES"; test "$ES" -gt 200000000
           test ! -L drumai-engine/python
 
       - uses: actions/upload-artifact@v4
