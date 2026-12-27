@@ -19,6 +19,7 @@ from pathlib import Path
 from .beat_this_tempo import correct_tempo_map, resolve_checkpoint
 from .drum_events import DrumEvent, DrumInstrument, DrumPerformance
 from .midi_adapter import midi_to_performance, performance_to_midi
+from .tempo_refine import refine_tempo_map
 
 
 class EngineUnavailableError(RuntimeError):
@@ -805,15 +806,28 @@ class DrumScriptEngine:
             # which dumped htdemucs/ into the worker's CWD.
             drums_stem = _extract_drum_stem(isolated_audio, work_dir)
 
-            def transcribe_performance(audio: Path, out_name: str) -> DrumPerformance:
+            raw_onsets: list[tuple[float, float]] = []
+
+            def transcribe_performance(
+                audio: Path, out_name: str, *, capture_onsets: bool = False
+            ) -> DrumPerformance:
                 with _override_kick_thresholds(self.kick_config):
+                    # verbose=True exposes the raw pre-quantization
+                    # onsets; tempo grid refinement must fit those,
+                    # never the snapped MIDI event times.
                     result = engine.transcribe(
                         str(audio),
                         full_song=False,
                         midi_only=True,
-                        verbose=False,
+                        verbose=True,
                         output_dir=str(work_dir / out_name),
                     )
+                if capture_onsets and isinstance(result, dict):
+                    for onset in result.get("onsets") or []:
+                        try:
+                            raw_onsets.append((float(onset), 1.0))
+                        except (TypeError, ValueError):
+                            continue
                 if not isinstance(result, dict) or not result.get("midi_path"):
                     keys = sorted(result) if isinstance(result, dict) else []
                     raise EngineOutputError(
@@ -845,7 +859,9 @@ class DrumScriptEngine:
                 return performance
 
             # A v1.1: primary transcription eats the raw stem (EQ off).
-            normalized = transcribe_performance(drums_stem, "transcribe_out")
+            normalized = transcribe_performance(
+                drums_stem, "transcribe_out", capture_onsets=True
+            )
             # Phase 1 rule: crash decay suppression on the canonical
             # performance (see apply_crash_decay_suppression). The output
             # MIDI is written from this performance, not from the
@@ -889,7 +905,15 @@ class DrumScriptEngine:
             tempo_map, _tempo_source = correct_tempo_map(
                 normalized.tempo_map, isolated_audio, self.beat_this_checkpoint
             )
-            normalized = normalized.model_copy(update={"tempo_map": tempo_map})
+            # Grid refinement around the coarse tempo (+/-3%): the
+            # tempogram bins cannot represent e.g. 98 BPM (nearest bin
+            # 99.38), biasing tempo and drifting the quantization grid.
+            # Gate failure keeps the coarse tempo, flagged in
+            # tempo_status. See app.tempo_refine.
+            tempo_map, tempo_status = refine_tempo_map(tempo_map, raw_onsets)
+            normalized = normalized.model_copy(
+                update={"tempo_map": tempo_map, "tempo_status": tempo_status}
+            )
             event_end = max(event.time_seconds for event in normalized.events)
             tempo_end = max(change.time_seconds for change in normalized.tempo_map)
             performance = normalized.model_copy(

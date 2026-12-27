@@ -75,6 +75,9 @@ class DrumPerformance(BaseModel):
     suppressed_events: list[DrumEvent] = Field(default_factory=list)
     # Outcome of the kick verifier lane ("applied: ..." / "fallback: ...").
     verifier_status: str = "not_run"
+    # Tempo grid refinement outcome ("refined: ..." /
+    # "low_confidence: kept coarse ..."); see app.tempo_refine.
+    tempo_status: str = "not_run"
 
     @field_validator("duration_seconds")
     @classmethod
