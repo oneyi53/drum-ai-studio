@@ -124,10 +124,17 @@ class KickClassificationConfig:
     (see module comment); pass ``lfer_min=0.32`` explicitly for the stock
     upstream rule.
 
-    ``eq_preprocessing`` applies the measured kick EQ curve (30 Hz
-    high-pass + 120 Hz low-shelf +6 dB) to the separated drums stem
-    before transcription; it is on by default. Pass ``False`` to restore
-    the pre-EQ behaviour. Stock upstream behaviour is ``lfer_min=0.32`` with
+    ``eq_preprocessing`` enables the measured kick EQ curve (30 Hz
+    high-pass + 120 Hz low-shelf +6 dB) as a FALLBACK kick source only
+    (dual-path fix A v1.1, 2026-12-27): the primary transcription always
+    eats the raw drums stem, because Georgy Porgy A/B measurement showed
+    the EQ costs ~40 snares (301 vs 341), open hats 139 -> 27 and
+    crashes 24 -> 2, while final kicks already come from the ADTOF kick
+    lane. Only a technical kick-lane failure (exception / timeout /
+    missing / corrupt / empty output) re-runs transcription on the EQ'd
+    stem and whole-set replaces the kick events; non-kick events are
+    untouched. Pass ``False`` to disable the EQ fallback entirely.
+    Stock upstream behaviour is ``lfer_min=0.32`` with
     ``eq_preprocessing=False``.
     """
 
@@ -378,7 +385,12 @@ def apply_adtof_kick_lane(
     except _RustKickUnavailable as exc:
         rust_note = f"rust kick-lane unavailable ({exc}); python path used"
     else:
-        if rust_status.startswith("skipped"):
+        if not kept and not suppressed:
+            rust_note = (
+                "rust kick-lane unavailable (empty kick lane output); "
+                "python path used"
+            )
+        elif rust_status.startswith("skipped"):
             rust_note = (
                 f"rust kick-lane unavailable (rust verifier {rust_status}); "
                 "python path used"
@@ -393,8 +405,6 @@ def apply_adtof_kick_lane(
 
         predict_fn = predict_fn or predict_kick
         verify_fn = verify_fn or verify_kicks
-    from .adtof_kick import AdtofUnavailableError
-
     def _with_rust_note(status: str) -> str:
         return f"{status}; {rust_note}" if rust_note else status
 
@@ -402,13 +412,28 @@ def apply_adtof_kick_lane(
         adtof = predict_fn(mix_path)
         protected = [(e.time_seconds, e.confidence or 1.0) for e in manual_kicks]
         result = verify_fn(drums_stem, adtof.kicks, adtof.onsets, protected)
-    except (AdtofUnavailableError, OSError, RuntimeError) as exc:
+    except Exception as exc:  # noqa: BLE001 - any technical failure falls back
+        # A v1.1: exception/timeout/missing/corrupt/empty are technical
+        # failures; the caller decides on the EQ fallback from the status.
+        detail = (
+            str(exc)
+            if isinstance(exc, (OSError, RuntimeError))
+            else f"{type(exc).__name__}: {exc}"
+        )
         return performance.model_copy(
-            update={"verifier_status": _with_rust_note(f"fallback: {exc}")}
+            update={"verifier_status": _with_rust_note(f"fallback: {detail}")}
         )
     if result.status.startswith("skipped"):
         return performance.model_copy(
             update={"verifier_status": _with_rust_note(f"fallback: {result.status}")}
+        )
+    if not result.kept and not result.suppressed:
+        return performance.model_copy(
+            update={
+                "verifier_status": _with_rust_note(
+                    "fallback: empty kick lane output"
+                )
+            }
         )
     return _merge_kick_lane(
         performance,
@@ -655,21 +680,87 @@ def audio_duration_seconds(audio_path: Path) -> float:
     return duration
 
 
+def _kick_lane_technical_failure(verifier_status: str) -> bool:
+    """True only for technical kick-lane failure (A v1.1 trigger rule).
+
+    Technical = exception / timeout / missing / corrupt / empty output,
+    recorded by :func:`apply_adtof_kick_lane` as ``fallback: <reason>``.
+    A verifier ``skipped`` (insufficient donors) is a data condition, not
+    a technical failure, and never triggers the EQ fallback; neither do
+    low confidence or low kick counts on an applied lane.
+    """
+    if not verifier_status.startswith("fallback:"):
+        return False
+    reason = verifier_status[len("fallback:"):].strip()
+    return not reason.startswith("skipped")
+
+
+def _replace_kicks_whole_set(
+    performance: DrumPerformance,
+    eq_performance: DrumPerformance,
+    *,
+    reason: str,
+) -> DrumPerformance:
+    """Whole-set kick replacement from the EQ path (A v1.1).
+
+    Single authoritative kick source: every model kick is dropped and the
+    EQ path's kicks take their place — no per-event fusion. Non-kick
+    events are the identical records from ``performance`` (invariant);
+    manually corrected kicks are preserved and win over an EQ kick at
+    the same instant. Status is marked ``eq_fallback``.
+    """
+    non_kick = [
+        e for e in performance.events if e.instrument is not DrumInstrument.KICK
+    ]
+    manual_kicks = [
+        e
+        for e in performance.events
+        if e.instrument is DrumInstrument.KICK and e.manually_corrected
+    ]
+    manual_times = {round(e.time_seconds, 6) for e in manual_kicks}
+    eq_kicks = [
+        e
+        for e in eq_performance.events
+        if e.instrument is DrumInstrument.KICK
+        and round(e.time_seconds, 6) not in manual_times
+    ]
+    events = sorted(non_kick + manual_kicks + eq_kicks, key=lambda e: e.time_seconds)
+    merged = performance.model_copy(
+        update={
+            "events": events,
+            "suppressed_events": [],
+            "verifier_status": (
+                f"eq_fallback: {reason}; kick lane replaced whole-set "
+                f"from EQ path ({len(eq_kicks)} kicks)"
+            ),
+        }
+    )
+    # Invariant: non-kick events identical before/after replacement.
+    assert [
+        e for e in merged.events if e.instrument is not DrumInstrument.KICK
+    ] == non_kick
+    return merged
+
+
 class DrumScriptEngine:
     """Run a full-song DrumScript transcription and normalize its MIDI output.
 
     ``kick_config`` overrides the upstream kick classification gate for this
     engine instance only (module attributes are restored after each call).
-    The default applies the measured ``lfer_min=0.10`` gate and the
-    measured kick EQ preprocessing (30 Hz high-pass + 120 Hz low-shelf
-    +6 dB, applied to the separated drums stem after Demucs); pass an
+    The default applies the measured ``lfer_min=0.10`` gate; pass an
     explicit upstream config for stock DrumScript behaviour.
 
-    Pipeline (Phase 1, 2026-11-16): Demucs runs on the raw mix, the EQ
-    goes only on the drums stem, ``transcribe`` runs on that stem with
-    ``full_song=False`` (no second separation, no ``htdemucs/`` dump in
-    the worker directory), and the crash decay suppression is applied to
-    the canonical performance before the output MIDI is written from it.
+    Pipeline (Phase 1, 2026-11-16; dual-path A v1.1, 2026-12-27): Demucs
+    runs on the raw mix and ``transcribe`` runs on the RAW drums stem
+    with ``full_song=False`` (no second separation, no ``htdemucs/``
+    dump in the worker directory). The kick EQ no longer feeds the
+    primary transcription — Georgy Porgy A/B showed it costs ~40 snares
+    and most open hats/crashes while final kicks come from the ADTOF
+    lane anyway. Only a technical kick-lane failure re-runs
+    ``transcribe`` on the EQ'd stem and whole-set replaces kicks
+    (``eq_fallback`` status; non-kick events identical). Crash decay
+    suppression is applied to the canonical performance before the
+    output MIDI is written from it.
     No bass-stem kick channel and no one-label rule are applied — both
     were measured and rolled back (see the Phase 1 comment above
     ``CRASH_DECAY_WINDOW_SECONDS``).
@@ -713,51 +804,85 @@ class DrumScriptEngine:
             # transcribe run Demucs itself with no output directory,
             # which dumped htdemucs/ into the worker's CWD.
             drums_stem = _extract_drum_stem(isolated_audio, work_dir)
-            transcribe_audio = drums_stem
-            if self.kick_config.eq_preprocessing:
-                transcribe_audio = _prepare_eq_audio(drums_stem, work_dir)
-            with _override_kick_thresholds(self.kick_config):
-                result = engine.transcribe(
-                    str(transcribe_audio),
-                    full_song=False,
-                    midi_only=True,
-                    verbose=False,
-                    output_dir=str(work_dir / "transcribe_out"),
-                )
-            if not isinstance(result, dict) or not result.get("midi_path"):
-                keys = sorted(result) if isinstance(result, dict) else []
-                raise EngineOutputError(
-                    f"DrumScript returned no MIDI path (result keys: {keys})"
-                )
-            reported_path = Path(result["midi_path"])
-            candidates = [reported_path]
-            if not reported_path.is_absolute():
-                candidates.extend(
-                    [
-                        work_dir / reported_path,
-                        work_dir / "transcribe_out" / reported_path,
-                        isolated_audio.parent / reported_path,
-                    ]
-                )
-            midi_source = next((path for path in candidates if path.is_file()), None)
-            if midi_source is None or midi_source.stat().st_size == 0:
-                raise EngineOutputError("DrumScript MIDI output is missing or empty")
 
-            normalized = midi_to_performance(midi_source)
-            if not normalized.events:
-                raise EngineOutputError(
-                    "DrumScript MIDI contains no GM percussion events on channel 10"
+            def transcribe_performance(audio: Path, out_name: str) -> DrumPerformance:
+                with _override_kick_thresholds(self.kick_config):
+                    result = engine.transcribe(
+                        str(audio),
+                        full_song=False,
+                        midi_only=True,
+                        verbose=False,
+                        output_dir=str(work_dir / out_name),
+                    )
+                if not isinstance(result, dict) or not result.get("midi_path"):
+                    keys = sorted(result) if isinstance(result, dict) else []
+                    raise EngineOutputError(
+                        f"DrumScript returned no MIDI path (result keys: {keys})"
+                    )
+                reported_path = Path(result["midi_path"])
+                candidates = [reported_path]
+                if not reported_path.is_absolute():
+                    candidates.extend(
+                        [
+                            work_dir / reported_path,
+                            work_dir / out_name / reported_path,
+                            isolated_audio.parent / reported_path,
+                        ]
+                    )
+                midi_source = next(
+                    (path for path in candidates if path.is_file()), None
                 )
+                if midi_source is None or midi_source.stat().st_size == 0:
+                    raise EngineOutputError(
+                        "DrumScript MIDI output is missing or empty"
+                    )
+                performance = midi_to_performance(midi_source)
+                if not performance.events:
+                    raise EngineOutputError(
+                        "DrumScript MIDI contains no GM percussion events "
+                        "on channel 10"
+                    )
+                return performance
+
+            # A v1.1: primary transcription eats the raw stem (EQ off).
+            normalized = transcribe_performance(drums_stem, "transcribe_out")
             # Phase 1 rule: crash decay suppression on the canonical
             # performance (see apply_crash_decay_suppression). The output
             # MIDI is written from this performance, not from the
             # upstream file, so suppressed crashes do not leak back in.
             normalized = apply_crash_decay_suppression(normalized)
             # Phase 0b: kick lane from ADTOF step400 on the raw mix +
-            # render verifier on the separated stem. Falls back to the
-            # DrumScript kick lane (with verifier_status recorded) when
-            # the weights are absent or the verifier cannot run.
+            # render verifier on the separated stem.
             normalized = apply_adtof_kick_lane(normalized, isolated_audio, drums_stem)
+            # A v1.1 EQ fallback: ONLY a technical kick-lane failure
+            # (exception/timeout/missing/corrupt/empty) re-runs
+            # transcription on the EQ'd stem and whole-set replaces the
+            # kick events; non-kick events stay identical. Low
+            # confidence, low counts and verifier-skipped never trigger.
+            # An EQ-path failure keeps the raw performance and records
+            # eq_fallback_failed instead of losing the analysis.
+            if self.kick_config.eq_preprocessing and _kick_lane_technical_failure(
+                normalized.verifier_status
+            ):
+                reason = normalized.verifier_status
+                try:
+                    eq_audio = _prepare_eq_audio(drums_stem, work_dir)
+                    eq_performance = transcribe_performance(
+                        eq_audio, "transcribe_eq_out"
+                    )
+                except Exception as exc:  # noqa: BLE001 - keep raw result
+                    normalized = normalized.model_copy(
+                        update={
+                            "verifier_status": (
+                                f"{reason}; eq_fallback_failed: "
+                                f"{type(exc).__name__}: {exc}"
+                            )
+                        }
+                    )
+                else:
+                    normalized = _replace_kicks_whole_set(
+                        normalized, eq_performance, reason=reason
+                    )
             # Tempo correction runs on the original audio (pre-EQ) inside
             # the temp dir. Without a Beat This! checkpoint this is a
             # no-op: the stock tempo map is returned unchanged.
