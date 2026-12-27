@@ -114,7 +114,8 @@ def test_engine_adapter_separates_raw_mix_and_transcribes_stem(tmp_path, monkeyp
 
     assert calls["full_song"] is False
     assert calls["midi_only"] is True
-    assert calls["verbose"] is False
+    # verbose=True exposes raw onsets for tempo grid refinement.
+    assert calls["verbose"] is True
     # Demucs ran on the raw source copy (name "source.wav"), inside a
     # work dir (output_dir given, so nothing lands in the CWD).
     assert Path(calls["stem_input"]).name == "source.wav"
