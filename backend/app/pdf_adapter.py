@@ -293,10 +293,6 @@ def _render_with_verovio(
     (self-contained wheel) rendering 300-dpi pages instead of dropping to
     the low-fidelity ReportLab fallback.
     """
-    try:
-        import cairosvg
-    except (ImportError, OSError):
-        cairosvg = None
     import verovio
     from pypdf import PdfReader, PdfWriter
 
@@ -322,15 +318,10 @@ def _render_with_verovio(
         svg = toolkit.renderToSVG(page_number)
         if not svg:
             raise ValueError(f"Verovio failed to render score page {page_number}.")
-        if cairosvg is not None:
-            # Normalize SVG pixels to portrait A4 PDF points at CairoSVG 96 DPI.
-            page_pdf = cairosvg.svg2pdf(
-                bytestring=svg.encode("utf-8"),
-                output_width=PAGE_W * 96.0 / 72.0,
-                output_height=PAGE_H * 96.0 / 72.0,
-            )
-        else:
-            page_pdf = _svg_page_pdf_resvg(svg)
+        # resvg-py is primary: self-contained wheel, no native Cairo.
+        # (CairoSVG import can succeed on macOS while svg2pdf fails at
+        # call time, which used to drop exports to the ReportLab fallback.)
+        page_pdf = _svg_page_pdf_resvg(svg)
         page = writer.add_page(PdfReader(BytesIO(page_pdf)).pages[0])
         page.merge_page(_overlay_page(title, page_number, page_count))
     writer.add_metadata({"/Title": title, "/Author": "DrumAI Studio"})
