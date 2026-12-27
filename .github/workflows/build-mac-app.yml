@@ -189,6 +189,17 @@ jobs:
           du -sh drumai-engine "$SP/torch" "$SP/llvmlite" "$SP/scipy" 2>/dev/null || true
           drumai-engine/python/bin/python3 -c \
             "import torch, demucs, drumscript, librosa, resvg_py, verovio; print('engine imports ok', torch.__version__)"
+          # PDF export must engrave (resvg), not drop to ReportLab fallback
+          PYTHONPATH=drumai-engine drumai-engine/python/bin/python3 - <<'PYEOF'
+          from app.drum_events import DrumEvent, DrumInstrument, DrumPerformance, TempoChange
+          from app.pdf_adapter import performance_to_pdf
+          ev=[DrumEvent(time_seconds=i*0.25, instrument=DrumInstrument.CLOSED_HIHAT, velocity=70) for i in range(32)]
+          ev+=[DrumEvent(time_seconds=i*0.5, instrument=DrumInstrument.KICK, velocity=100) for i in range(16)]
+          perf=DrumPerformance(duration_seconds=8.5, tempo_map=[TempoChange(time_seconds=0,bpm=120,numerator=4,denominator=4)], events=sorted(ev,key=lambda e:e.time_seconds))
+          pdf=performance_to_pdf(perf,'Smoke')
+          assert pdf[:4]==b'%PDF' and b'System 1' not in pdf, 'PDF fell back to ReportLab renderer'
+          print('pdf engraving ok', len(pdf))
+          PYEOF
 
       - name: "Smoke 1: app alone serves UI, engine missing"
         run: |
