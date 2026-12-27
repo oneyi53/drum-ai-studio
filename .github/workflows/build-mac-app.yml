@@ -105,6 +105,7 @@ jobs:
             --name drumai-backend \
             --paths backend \
             --collect-all verovio \
+            --collect-all resvg_py \
             --exclude-module torch \
             --exclude-module torchaudio \
             --exclude-module demucs \
