@@ -1091,10 +1091,11 @@ def download_project_musicxml(
     with connect_db() as connection:
         row = connection.execute(
             """
-            SELECT performance_json
+            SELECT performance_json, projects.original_filename
             FROM analysis_jobs
-            WHERE project_id=? AND status='completed' AND performance_json IS NOT NULL
-            ORDER BY created_at DESC LIMIT 1
+            JOIN projects ON projects.id = analysis_jobs.project_id
+            WHERE analysis_jobs.project_id=? AND analysis_jobs.status='completed' AND performance_json IS NOT NULL
+            ORDER BY analysis_jobs.created_at DESC LIMIT 1
             """,
             (project_id,),
         ).fetchone()
@@ -1126,10 +1127,12 @@ def download_project_pdf(
     with connect_db() as connection:
         row = connection.execute(
             """
-            SELECT performance_json
+            SELECT performance_json, projects.original_filename
             FROM analysis_jobs
-            WHERE project_id=? AND status='completed' AND performance_json IS NOT NULL
-            ORDER BY created_at DESC LIMIT 1
+            JOIN projects ON projects.id = analysis_jobs.project_id
+            WHERE analysis_jobs.project_id=? AND analysis_jobs.status='completed'
+              AND performance_json IS NOT NULL
+            ORDER BY analysis_jobs.created_at DESC LIMIT 1
             """,
             (project_id,),
         ).fetchone()
@@ -1143,7 +1146,7 @@ def download_project_pdf(
     suffix = _instrument_export_suffix(instrument)
     try:
         pdf = performance_to_pdf(
-            performance, title=f"{project_id} — {suffix} Drum Score",
+            performance, title=f"{Path(row['original_filename']).stem} — {suffix} Drum Score",
             measures_per_system=measures_per_system,
         )
     except ValueError as exc:
@@ -1193,7 +1196,7 @@ def download_project_bundle(project_id: str, measures_per_system: int = 4) -> Re
     try:
         musicxml = performance_to_musicxml(performance)
         pdf = performance_to_pdf(
-            performance, title=f"{project_id} - Drum Score",
+            performance, title=f"{Path(row['original_filename']).stem} - Drum Score",
             measures_per_system=measures_per_system,
         )
     except ValueError as exc:

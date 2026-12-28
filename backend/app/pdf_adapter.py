@@ -136,6 +136,11 @@ def _apply_system_breaks(score_root: ET.Element, measures_per_system: int) -> No
     if measures_per_system not in {4, 5}:
         raise ValueError("measures_per_system must be 4 or 5")
     measures = score_root.findall("./part/measure")
+    for measure in measures:
+        # MusicXML export already carries 4-bar breaks; drop them so a
+        # 5-bar PDF grouping does not stack both sets of breaks.
+        for print_element in measure.findall("print"):
+            measure.remove(print_element)
     for measure_index, measure in enumerate(measures):
         if measure_index and measure_index % measures_per_system == 0:
             measure.insert(0, ET.Element("print", {"new-system": "yes"}))
@@ -215,9 +220,10 @@ def _prepare_print_score(
     """
     if measures_per_system not in {4, 5}:
         raise ValueError("measures_per_system must be 4 or 5")
-    # Verovio's SMuFL metronome-note glyph is missing in some packaged font
-    # sets. Preserve the exact tempo in PDF as readable text while keeping the
-    # MusicXML download's semantic metronome marking untouched.
+    # The quarter-note glyph (U+2669 / SMuFL U+E1D5) does not render in
+    # the packaged Verovio/resvg font chain (verified: invisible/tiny),
+    # so print tempo as plain text. MusicXML keeps the semantic
+    # metronome marking.
     score_root = ET.fromstring(performance_to_musicxml(performance))
     # Omit silent tail bars from the printable PDF, without changing MusicXML download.
     _trim_trailing_empty_measures(score_root)
@@ -237,7 +243,7 @@ def _prepare_print_score(
             continue
         per_minute = metronome.findtext("per-minute", "120")
         direction_type.remove(metronome)
-        ET.SubElement(direction_type, "words", {"font-weight": "bold", "font-size": "14"}).text = f"\u2669 = {_format_tempo_text(per_minute)}"
+        ET.SubElement(direction_type, "words", {"font-weight": "bold", "font-size": "14"}).text = f"Tempo: {_format_tempo_text(per_minute)} BPM"
     return score_root
 
 
@@ -257,8 +263,17 @@ def _overlay_page(title: str, page_number: int, page_count: int):
     buffer = BytesIO()
     pdf = canvas.Canvas(buffer, pagesize=A4)
     if page_number == 1 and title:
-        pdf.setFont("Times-Roman", 24)
-        pdf.drawCentredString(PAGE_W / 2, PAGE_H - 58, title[:90])
+        # Shrink to fit instead of clipping long titles at the page edge.
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+
+        size = 24.0
+        while size > 10 and stringWidth(title, "Times-Roman", size) > PAGE_W - 76:
+            size -= 1
+        text = title
+        while text and stringWidth(text, "Times-Roman", size) > PAGE_W - 76:
+            text = text[:-2].rstrip() + "…"
+        pdf.setFont("Times-Roman", size)
+        pdf.drawCentredString(PAGE_W / 2, PAGE_H - 58, text)
     elif page_count > 1:
         pdf.setFont("Times-Roman", 11)
         pdf.drawString(42, PAGE_H - 40, str(page_number))

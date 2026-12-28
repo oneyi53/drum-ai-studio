@@ -18,6 +18,10 @@ from .drum_events import DrumEvent, DrumInstrument, DrumPerformance, TempoChange
 from .midi_adapter import INSTRUMENT_TO_GM_NOTE
 
 DIVISIONS = 480
+#: Export grid floor: onsets snap to the nearest 32nd note so no
+#: 64th/128th values appear in either export (PDF or MusicXML).
+MIN_TICKS = DIVISIONS // 8  # one 32nd note
+MEASURES_PER_SYSTEM = 4
 #: Staff positions (display-step, display-octave, notehead) per the
 #: Weinberg/PAS drum layout, cross-checked against MuseScore's default
 #: drumset (its drum palette) for the GM pitch each instrument maps to:
@@ -64,6 +68,11 @@ REST_DISPLAY: dict[int, tuple[str, int]] = {
     HAND_VOICE: ("B", 4),
     FOOT_VOICE: ("D", 4),
 }
+
+
+def _snap_ticks(ticks: int) -> int:
+    """Snap a tick position to the nearest 32nd-note grid point."""
+    return int(ticks / MIN_TICKS + 0.5) * MIN_TICKS
 
 
 def _voice_of(instrument: DrumInstrument) -> int:
@@ -306,46 +315,6 @@ def _choose_hit_duration(gap: int, divisions: int = DIVISIONS) -> tuple[int, str
     return gap, smallest_type, 0, actual_notes, normal_notes
 
 
-def _tie_markers(position: int, total: int) -> tuple[str, ...]:
-    """Tie types for one fragment of a tie chain, by position in the chain.
-
-    The first fragment starts the tie, the last stops it, and a middle
-    fragment both stops the previous one and starts the next. A chain
-    needs at least two fragments (one on each side of the barline).
-    """
-    if total < 2:
-        raise ValueError("a tie chain needs at least two fragments")
-    if position == 0:
-        return ("start",)
-    if position == total - 1:
-        return ("stop",)
-    return ("stop", "start")
-
-
-#: (duration, type, dots) fragments on each side of a barline tie split.
-TieFragments = tuple[list[tuple[int, str, int]], list[tuple[int, str, int]]]
-
-
-def _split_duration_at_barline(
-    duration: int, first_segment: int, divisions: int = DIVISIONS
-) -> TieFragments | None:
-    """Split a note duration at the barline into tied fragments, or None.
-
-    Both sides must decompose into exact standard/dotted note values;
-    when either side is not exactly representable the caller keeps the
-    old truncated duration instead of emitting an inexact tie, so total
-    duration is always conserved by the returned fragments.
-    """
-    if first_segment <= 0 or first_segment >= duration:
-        return None
-    try:
-        first = decompose_rhythmic_duration(first_segment, divisions)
-        second = decompose_rhythmic_duration(duration - first_segment, divisions)
-    except ValueError:
-        return None
-    return first, second
-
-
 def _next_voice_beat(beats: list[float], beat: float) -> float | None:
     """Next hit beat in a voice after the given beat, or None."""
     index = bisect_right(beats, beat)
@@ -535,6 +504,34 @@ def _apply_beams(part: ET.Element) -> None:
             _beam_voice_stream(stream, boundaries, effective_divisions)
 
 
+def _trim_trailing_empty_measures(part: ET.Element) -> int:
+    """Drop silent tail measures so MusicXML and PDF end at the same bar.
+
+    Direction markings in trimmed measures move to the last audible bar.
+    """
+    measures = _musicxml_children(part, "measure")
+    last_audible = max(
+        (i for i, m in enumerate(measures) if m.find("note") is not None),
+        default=0,
+    )
+    removed = measures[last_audible + 1 :]
+    for measure in removed:
+        for direction in measure.findall("direction"):
+            measures[last_audible].append(direction)
+        part.remove(measure)
+    return len(removed)
+
+
+def _apply_system_breaks(part: ET.Element) -> None:
+    """Explicit line break every MEASURES_PER_SYSTEM bars, as in the PDF.
+
+    MuseScore honours <print new-system>, so both exports share layout.
+    """
+    for index, measure in enumerate(_musicxml_children(part, "measure")):
+        if index and index % MEASURES_PER_SYSTEM == 0:
+            measure.insert(0, ET.Element("print", {"new-system": "yes"}))
+
+
 def performance_to_musicxml(performance: DrumPerformance) -> str:
     """Return a MusicXML 4.0 score for a canonical drum performance."""
     changes = _tempo_changes(performance)
@@ -611,13 +608,6 @@ def performance_to_musicxml(performance: DrumPerformance) -> str:
         voice_beats[_voice_of(event.instrument)].append(beat)
     for beats in voice_beats.values():
         beats.sort()
-    # Continuation fragments a tied hit leaves for the next measure, keyed by
-    # voice: (instrument, velocity, [(duration, type, dots, tie markers), ...]).
-    # Only one hit per voice can cross a barline (the last hit of the voice
-    # in the measure), so one pending tie per voice is enough.
-    pending_ties: dict[
-        int, tuple[DrumInstrument, int, list[tuple[int, str, int, tuple[str, ...]]]]
-    ] = {}
     previous_meter: tuple[int, int] | None = None
     for measure_number, (start, end, numerator, denominator) in enumerate(measures, 1):
         measure_attributes = {"number": str(measure_number)}
@@ -669,8 +659,7 @@ def performance_to_musicxml(performance: DrumPerformance) -> str:
         cursor = 0
         for voice_number in (HAND_VOICE, FOOT_VOICE):
             notes = by_voice.get(voice_number, [])
-            continuation = pending_ties.pop(voice_number, None)
-            if not notes and continuation is None:
+            if not notes:
                 continue
             emitted_voices += 1
             if emitted_voices > 1:
@@ -681,27 +670,10 @@ def performance_to_musicxml(performance: DrumPerformance) -> str:
                 backup = ET.SubElement(measure, "backup")
                 _add_text(backup, "duration", cursor)
             cursor = 0
-            if continuation is not None:
-                # A tied hit from the previous measure continues here at
-                # onset 0; the hit loop below fills any gap to the next hit.
-                continuation_instrument, velocity, fragments = continuation
-                for frag_duration, frag_type, frag_dots, frag_ties in fragments:
-                    _add_note(
-                        measure,
-                        continuation_instrument,
-                        velocity,
-                        frag_duration,
-                        frag_type,
-                        voice_number=voice_number,
-                        chord=False,
-                        dots=frag_dots,
-                        ties=frag_ties,
-                    )
-                    cursor += frag_duration
             index = 0
             while index < len(notes):
                 event, beat = notes[index]
-                onset = max(0, round((beat - start) * DIVISIONS))
+                onset = max(0, _snap_ticks(round((beat - start) * DIVISIONS)))
                 if onset >= measure_duration:
                     # A hit rounding onto (or past) the barline has no
                     # position inside this measure: emitting it would
@@ -724,13 +696,13 @@ def performance_to_musicxml(performance: DrumPerformance) -> str:
                             cursor += rest_duration
 
                 group = []
-                while index < len(notes) and round((notes[index][1] - start) * DIVISIONS) == onset:
+                while index < len(notes) and _snap_ticks(round((notes[index][1] - start) * DIVISIONS)) == onset:
                     group.append(notes[index][0])
                     index += 1
 
                 has_next_hit = index < len(notes)
                 if has_next_hit:
-                    next_onset = round((notes[index][1] - start) * DIVISIONS)
+                    next_onset = _snap_ticks(round((notes[index][1] - start) * DIVISIONS))
                 else:
                     # Last hit of this voice in the measure: the gap runs to
                     # the next hit of the same voice anywhere, so a duration
@@ -740,11 +712,14 @@ def performance_to_musicxml(performance: DrumPerformance) -> str:
                     group_end_beat = notes[index - 1][1]
                     next_beat = _next_voice_beat(voice_beats[voice_number], group_end_beat)
                     next_onset = (
-                        round((next_beat - start) * DIVISIONS)
+                        _snap_ticks(round((next_beat - start) * DIVISIONS))
                         if next_beat is not None
                         else measure_duration
                     )
-                available_gap = next_onset - onset
+                # Cross-barline durations truncate at the barline (no ties):
+                # drum hits do not sustain, and tied fragments were a
+                # visible PDF/MuseScore divergence.
+                available_gap = min(next_onset, measure_duration) - onset
                 (
                     note_duration,
                     note_type,
@@ -752,80 +727,21 @@ def performance_to_musicxml(performance: DrumPerformance) -> str:
                     actual_notes,
                     normal_notes,
                 ) = _choose_hit_duration(available_gap, DIVISIONS)
-                tie_split: TieFragments | None = None
-                if (
-                    not has_next_hit
-                    and next_onset > measure_duration
-                    and onset + note_duration > measure_duration
-                ):
-                    tie_split = _split_duration_at_barline(
-                        note_duration, measure_duration - onset, DIVISIONS
+                for chord_index, grouped_event in enumerate(group):
+                    _add_note(
+                        measure,
+                        grouped_event.instrument,
+                        grouped_event.velocity,
+                        note_duration,
+                        note_type,
+                        voice_number=voice_number,
+                        chord=chord_index > 0,
+                        dots=note_dots,
+                        actual_notes=actual_notes,
+                        normal_notes=normal_notes,
                     )
-                    if tie_split is None:
-                        # Either side is not exactly representable: keep the
-                        # old truncated duration instead of an inexact tie.
-                        (
-                            note_duration,
-                            note_type,
-                            note_dots,
-                            actual_notes,
-                            normal_notes,
-                        ) = _choose_hit_duration(measure_duration - onset, DIVISIONS)
-                if tie_split is not None:
-                    first_fragments, second_fragments = tie_split
-                    all_fragments = first_fragments + second_fragments
-                    for frag_index, (frag_duration, frag_type, frag_dots) in enumerate(
-                        first_fragments
-                    ):
-                        frag_ties = _tie_markers(frag_index, len(all_fragments))
-                        for chord_index, grouped_event in enumerate(group):
-                            # Only the parent pitch is tied; chord tones end
-                            # at the barline, as with beaming (parent only).
-                            _add_note(
-                                measure,
-                                grouped_event.instrument,
-                                grouped_event.velocity,
-                                frag_duration,
-                                frag_type,
-                                voice_number=voice_number,
-                                chord=chord_index > 0,
-                                dots=frag_dots,
-                                ties=frag_ties if chord_index == 0 else (),
-                            )
-                    cursor = measure_duration
-                    pending_ties[voice_number] = (
-                        group[0].instrument,
-                        group[0].velocity,
-                        [
-                            (
-                                frag_duration,
-                                frag_type,
-                                frag_dots,
-                                _tie_markers(
-                                    len(first_fragments) + frag_index,
-                                    len(all_fragments),
-                                ),
-                            )
-                            for frag_index, (frag_duration, frag_type, frag_dots) in enumerate(
-                                second_fragments
-                            )
-                        ],
-                    )
-                else:
-                    for chord_index, grouped_event in enumerate(group):
-                        _add_note(
-                            measure,
-                            grouped_event.instrument,
-                            grouped_event.velocity,
-                            note_duration,
-                            note_type,
-                            voice_number=voice_number,
-                            chord=chord_index > 0,
-                            dots=note_dots,
-                            actual_notes=actual_notes,
-                            normal_notes=normal_notes,
-                        )
-                    cursor = onset + note_duration
+                cursor = onset + note_duration
+
 
                 if has_next_hit:
                     if cursor < next_onset:
@@ -853,12 +769,8 @@ def performance_to_musicxml(performance: DrumPerformance) -> str:
                 _add_text(forward, "duration", measure_duration - cursor)
                 cursor = measure_duration
 
-    if pending_ties:
-        raise ValueError(
-            "tied continuations were never emitted: "
-            + ", ".join(sorted(f"voice {voice}" for voice in pending_ties))
-        )
-
+    _trim_trailing_empty_measures(part)
+    _apply_system_breaks(part)
     _apply_beams(part)
 
     ET.indent(root, space="  ")
