@@ -278,10 +278,15 @@ def test_prepare_print_score_rounds_tempo_text_to_one_decimal():
     )
     score_root = pdf_adapter._prepare_print_score(performance, 4)
     words = [element.text for element in score_root.findall(".//words")]
-    assert "\u2669 = 60.1" in words
+    assert "Tempo: 60.1 BPM" in words
     assert not any("60.0927" in (text or "") for text in words)
 
     integer_tempo = _groove_performance(1)
     score_root = pdf_adapter._prepare_print_score(integer_tempo, 4)
     words = [element.text for element in score_root.findall(".//words")]
-    assert "\u2669 = 120" in words
+    assert "Tempo: 120 BPM" in words
+
+
+def test_overlay_long_title_fits_page():
+    page = pdf_adapter._overlay_page("A" * 120 + " - Drum Score", 1, 1)
+    assert page is not None

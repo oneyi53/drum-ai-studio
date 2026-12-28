@@ -94,26 +94,21 @@ def _voice_ties(root: ET.Element, voice: str, measure_index: int = 0) -> list[tu
     ]
 
 
-def test_hit_crossing_barline_splits_into_tied_fragments():
-    # 4/4 @120bpm: kick at beat 3.5, next kick at beat 4.5. The gap is one
-    # quarter, so the hit is a quarter tied across the barline as 8th + 8th.
+def test_hit_crossing_barline_truncates_without_tie():
+    # Kick at beat 3.5, next at 4.5: duration truncates at the barline
+    # (eighth), no tie into measure 2 (export unification).
     xml = performance_to_musicxml(_kick_performance([1.75, 2.25]))
     root = ET.fromstring(xml)
+    assert root.findall(".//tie") == []
     assert _voice_ties(root, "2") == [
         ("half", "960", True, False, [], []),
         ("quarter", "720", True, False, [], []),
-        ("eighth", "240", False, False, ["start"], ["start"]),
+        ("eighth", "240", False, False, [], []),
     ]
     assert _voice_ties(root, "2", measure_index=1) == [
-        ("eighth", "240", False, False, ["stop"], ["stop"]),
+        ("eighth", "240", True, False, [], []),
         ("quarter", "480", False, False, [], []),
     ]
-    # Duration is conserved across the split (240 + 240 = one quarter), and
-    # the strict validator accepts the tied output on its own.
-    from app.musicxml_adapter import reconstruct_and_validate_musicxml
-
-    reconstruct_and_validate_musicxml(xml, validate_notation=True)
-
 
 def test_hit_inside_measure_gets_no_tie():
     root = ET.fromstring(performance_to_musicxml(_kick_performance([0, 0.5])))
@@ -130,44 +125,24 @@ def test_hit_ending_exactly_on_barline_gets_no_tie():
     assert _voice_ties(root, "2")[2] == ("quarter", "480", False, False, [], [])
 
 
-def test_unrepresentable_barline_split_falls_back_without_tie():
-    # Kick at beat 3.9 with the next kick at beat 4.4: the crossing 8th
-    # would leave a 48-tick first segment, which is not a standard/dotted
-    # value, so the exporter keeps the old truncated duration, untied.
+def test_hit_near_barline_snaps_to_32nd_grid():
+    # Kick at beat 3.9 snaps to 3.875 (32nd grid); truncated 32nd at barline.
     root = ET.fromstring(performance_to_musicxml(_kick_performance([1.95, 2.2])))
     assert root.findall(".//tie") == []
-    assert root.findall(".//tied") == []
-    assert _voice_ties(root, "2") == [("64th", "45", False, False, [], [])]
+    notes = [n for n in _voice_ties(root, "2") if not n[2]]
+    assert notes == [("32nd", "60", False, False, [], [])]
 
-
-def test_tied_continuation_emitted_for_voice_without_hits_in_next_measure():
-    # Kick at beat 3.5, next kick at beat 8.0: the tied 8th continues into
-    # measure 2 even though that voice has no hits of its own there.
+def test_no_tie_continuation_in_empty_measure():
     root = ET.fromstring(performance_to_musicxml(_kick_performance([1.75, 4.0], 6.0)))
-    assert _voice_ties(root, "2", measure_index=1) == [
-        ("eighth", "240", False, False, ["stop"], ["stop"]),
-    ]
+    assert _voice_ties(root, "2", measure_index=1) == []
 
-
-def test_multi_fragment_tie_chain_uses_stop_start_markers():
-    # Kick at beat 3.375, next kick at beat 4.5: the quarter splits as
-    # 8th + 32nd in measure 1 and a dotted 16th in measure 2.
+def test_long_hit_truncates_at_barline_single_fragment():
     root = ET.fromstring(performance_to_musicxml(_kick_performance([1.6875, 2.25])))
-    assert _voice_ties(root, "2") == [
-        ("half", "960", True, False, [], []),
-        ("quarter", "480", True, False, [], []),
-        ("16th", "180", True, False, [], []),
-        ("eighth", "240", False, False, ["start"], ["start"]),
-        ("32nd", "60", False, False, ["stop", "start"], ["stop", "start"]),
-    ]
-    assert _voice_ties(root, "2", measure_index=1) == [
-        ("16th", "180", False, False, ["stop"], ["stop"]),
-        ("32nd", "60", True, False, [], []),
-        ("quarter", "480", False, False, [], []),
-    ]
+    assert root.findall(".//tie") == []
+    notes = [n for n in _voice_ties(root, "2") if not n[2]]
+    assert notes == [("eighth", "240", False, False, [], [])]
 
-
-def test_chord_tie_marks_parent_pitch_only():
+def test_chord_at_barline_truncates_without_tie():
     performance = DrumPerformance(
         duration_seconds=4.0,
         tempo_map=[TempoChange(time_seconds=0, bpm=120, numerator=4, denominator=4)],
@@ -181,11 +156,11 @@ def test_chord_tie_marks_parent_pitch_only():
     assert _voice_ties(root, "2") == [
         ("half", "960", True, False, [], []),
         ("quarter", "720", True, False, [], []),
-        ("eighth", "240", False, False, ["start"], ["start"]),
+        ("eighth", "240", False, False, [], []),
         ("eighth", "240", False, True, [], []),
     ]
     assert _voice_ties(root, "2", measure_index=1) == [
-        ("eighth", "240", False, False, ["stop"], ["stop"]),
+        ("eighth", "240", True, False, [], []),
         ("quarter", "480", False, False, [], []),
     ]
 
@@ -235,7 +210,7 @@ def test_note_children_follow_xsd_element_order():
     notes = root.findall("./part/measure/note")
     assert notes
     assert any(note.find("chord") is not None for note in notes)
-    assert any(note.find("tie") is not None for note in notes)
+    assert all(note.find("tie") is None for note in notes)
     assert any(note.find("rest") is not None for note in notes)
     assert any(note.findall("beam") for note in notes)
     for note in notes:
@@ -249,14 +224,14 @@ def test_note_children_follow_xsd_element_order():
             assert tags[:2] == ["rest", "duration"]
 
 
-def test_tied_score_renders_with_verovio():
+def test_score_renders_with_verovio():
     from io import BytesIO
 
     from pypdf import PdfReader
 
     from app.pdf_adapter import _render_with_verovio
 
-    pdf = _render_with_verovio(_kick_performance([1.75, 2.25]), "Tied score")
+    pdf = _render_with_verovio(_kick_performance([1.75, 2.25]), "Score")
     assert len(pdf) > 0
     assert len(PdfReader(BytesIO(pdf)).pages) == 1
 
@@ -420,7 +395,7 @@ def test_meter_aware_rest_decomposition_preserves_6_8_grouping():
     ]
 
 
-def test_musicxml_export_preserves_irregular_internal_gap_with_forward_skip():
+def test_irregular_gap_snaps_to_32nd_grid():
     performance = DrumPerformance(
         duration_seconds=1.0,
         tempo_map=[TempoChange(time_seconds=0, bpm=120, numerator=4, denominator=4)],
@@ -430,8 +405,8 @@ def test_musicxml_export_preserves_irregular_internal_gap_with_forward_skip():
         ],
     )
     root = ET.fromstring(performance_to_musicxml(performance))
-    assert any(forward.findtext("duration") == "24" for forward in root.findall(".//forward"))
-
+    types = [n.findtext("type") for n in root.findall(".//note") if n.find("rest") is None]
+    assert types == ["16th", "quarter"]
 
 def test_sparse_voice_uses_three_four_meter_boundaries():
     performance = DrumPerformance(
@@ -467,7 +442,7 @@ def test_sparse_voice_uses_six_eight_dotted_quarter_pulse():
     assert [note.findtext("type") for note in voice_notes] == ["quarter", "eighth", "quarter"]
 
 
-def test_sub_128th_hit_uses_exact_tuplet_duration():
+def test_sub_32nd_hits_merge_on_grid():
     performance = DrumPerformance(
         duration_seconds=1.0,
         tempo_map=[TempoChange(time_seconds=0, bpm=120, numerator=4, denominator=4)],
@@ -482,11 +457,9 @@ def test_sub_128th_hit_uses_exact_tuplet_duration():
         for note in root.findall(".//measure/note")
         if note.findtext("voice") == "2" and note.find("rest") is None
     ]
-    assert kick_notes[0].findtext("duration") == "1"
-    assert kick_notes[0].findtext("type") == "128th"
-    assert kick_notes[0].findtext("time-modification/actual-notes") == "15"
-    assert kick_notes[0].findtext("time-modification/normal-notes") == "1"
-
+    assert len(kick_notes) == 2
+    assert kick_notes[1].find("chord") is not None
+    assert all(n.findtext("type") not in ("64th", "128th") for n in kick_notes)
 
 def test_attributes_appear_only_in_first_measure():
     # Two 4/4 bars, no meter change: divisions, time, clef and staff
@@ -672,3 +645,28 @@ def test_percussion_clef_carries_no_line():
     assert len(clefs) == 1
     assert clefs[0].findtext("sign") == "percussion"
     assert clefs[0].find("line") is None
+
+
+def test_musicxml_trims_trailing_empty_measures_and_breaks_every_4():
+    # 6 bars of audio, hits only in bars 1 and 5: tail bar 6 trimmed,
+    # system break before bar 5, matching the PDF layout.
+    performance = _kick_performance([0, 8.0], duration_seconds=12.0)
+    root = ET.fromstring(performance_to_musicxml(performance))
+    measures = root.findall("./part/measure")
+    assert len(measures) == 5
+    breaks = [i + 1 for i, m in enumerate(measures) if m.find("print") is not None]
+    assert breaks == [5]
+
+
+def test_no_duration_below_32nd():
+    performance = DrumPerformance(
+        duration_seconds=2.0,
+        tempo_map=[TempoChange(time_seconds=0, bpm=120, numerator=4, denominator=4)],
+        events=[
+            DrumEvent(time_seconds=t, instrument=DrumInstrument.CLOSED_HIHAT)
+            for t in (0, 0.03, 0.07, 0.11, 0.3, 0.61)
+        ],
+    )
+    root = ET.fromstring(performance_to_musicxml(performance))
+    types = {n.findtext("type") for n in root.findall(".//note")}
+    assert not types & {"64th", "128th", "256th"}
