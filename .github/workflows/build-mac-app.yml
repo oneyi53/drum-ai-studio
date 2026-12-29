@@ -183,6 +183,8 @@ jobs:
           cp "$DYLIB" drumai-engine/bin/libonnxruntime.dylib
           cp /tmp/adtof_step400.onnx drumai-engine/models/
           cp /tmp/adtof_step400_delta.pth drumai-engine/models/
+          base64 -d < backend/models/cymbal_shadow_v1.npz.b64 > drumai-engine/models/cymbal_shadow_v1.npz
+          echo "5db45c947f4edb14b39c95878f0a034ac0e0af4ca20fa8ecb617f348ce9e0bf7  drumai-engine/models/cymbal_shadow_v1.npz" | shasum -a 256 -c -
           cp THIRD_PARTY_NOTICES.md drumai-engine/
           printf '{"engine_version": "%s"}\n' "$ENGINE_VERSION" > drumai-engine/engine-version.json
           cat drumai-engine/engine-version.json
