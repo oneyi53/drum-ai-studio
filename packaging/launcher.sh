@@ -100,6 +100,8 @@ if [ -n "$ENGINE" ]; then
   export DRUMAI_ENGINE_VERSION="$ENGINE_VERSION"
   export DRUMAI_RUST_KICK_BIN="$ENGINE/bin/drum-transcribe"
   export DRUMAI_ADTOF_ONNX="$ENGINE/models/adtof_step400.onnx"
+  export DRUMAI_CYMBAL_SHADOW=1
+  export DRUMAI_CYMBAL_SHADOW_MODEL="$ENGINE/models/cymbal_shadow_v1.npz"
   export DRUMAI_ADTOF_DELTA="$ENGINE/models/adtof_step400_delta.pth"
   export PYTHONPATH="$ENGINE${PYTHONPATH:+:$PYTHONPATH}"
   exec "$ENGINE/python/bin/python3" "$ENGINE/mac_app_entry.py" "$@"
