@@ -1,0 +1,96 @@
+name: deformer-georgy
+
+# Manual only. Place this file at .github/workflows/deformer-georgy.yml and
+# separate_drums.py at deformer-gh/separate_drums.py in the repo, then run
+# via Actions > deformer-georgy > Run workflow, pasting the audio URL.
+# DeFormer weights/code are CC-BY-NC 4.0 (personal use).
+
+on:
+  workflow_dispatch:
+    inputs:
+      audio_url:
+        description: "Direct URL of the audio file (expiring Muse storage link)"
+        required: true
+        type: string
+      audio_sha256:
+        description: "Expected SHA256 of the audio file"
+        required: false
+        default: "095170baeb15020a9f5ca29bea3871696d26c9db348da8e54c9eebd62288d2ae"
+        type: string
+      model:
+        description: "DeFormer size (s approved; m only if memory fits)"
+        required: false
+        default: "s"
+        type: choice
+        options: ["s", "m"]
+
+permissions:
+  contents: read
+
+jobs:
+  separate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Show runner resources
+        run: |
+          nproc; free -h; df -h .
+
+      - name: Download audio
+        env:
+          AUDIO_URL: ${{ inputs.audio_url }}
+          AUDIO_SHA256: ${{ inputs.audio_sha256 }}
+        run: |
+          curl -fL --retry 3 -o georgy.mp3 "$AUDIO_URL"
+          ls -lh georgy.mp3
+          if [ -n "$AUDIO_SHA256" ]; then
+            echo "$AUDIO_SHA256  georgy.mp3" | sha256sum -c -
+          fi
+
+      - name: Download DeFormer code and weights
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          git clone --depth 1 https://github.com/facebookresearch/DeFormer.git
+          curl -fL --retry 3 -o "deformer_${MODEL}.pt" \
+            "https://huggingface.co/facebook/DeFormer/resolve/main/deformer_${MODEL}.pt"
+          ls -lh "deformer_${MODEL}.pt"
+          if [ "$MODEL" = "s" ]; then
+            echo "b29e871046261030f0d8a589d7d5f6db57b5779897cd9c0c4ede0c9f18dd2718  deformer_s.pt" | sha256sum -c -
+          else
+            echo "71e7349625f591af13ecfb2a6dee3411f80609be7066bb278826ef0952d6f7ae  deformer_m.pt" | sha256sum -c -
+          fi
+
+      - name: Install CPU torch and deps
+        run: |
+          pip install --quiet torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet soundfile numpy
+          python -c "import torch; print(torch.__version__)"
+
+      - name: Separate drums stem
+        env:
+          MODEL: ${{ inputs.model }}
+          DEFORMER_CODE: DeFormer
+          ATTN_CHUNK: "16"
+          BF16: "1"
+        run: |
+          python deformer-gh/separate_drums.py \
+            "deformer_${MODEL}.pt" georgy.mp3 "georgy-drums-deformer-${MODEL}.wav"
+
+      - name: Upload drums stem and stats
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: georgy-drums-deformer-${{ inputs.model }}
+          path: |
+            georgy-drums-deformer-*.wav
+            georgy-drums-deformer-*.wav.stats.json
+            georgy-drums-deformer-*.wav.partial.npz
+          if-no-files-found: warn
+          retention-days: 14
