@@ -931,5 +931,18 @@ class DrumScriptEngine:
             # are unchanged.
             midi_destination = output_dir / "performance.mid"
             performance_to_midi(performance, midi_destination)
+            # Cymbal shadow mode (opt-in, DRUMAI_CYMBAL_SHADOW=1): runs
+            # the Cedar-teacher classifier on the drums stem and logs
+            # JSONL only. Never alters performance/exports; failures
+            # are swallowed inside run_shadow.
+            from .cymbal_shadow import run_shadow, shadow_enabled
+
+            if shadow_enabled():
+                run_shadow(
+                    drums_stem,
+                    [t for t, _ in raw_onsets],
+                    performance,
+                    output_dir,
+                )
 
         return performance, midi_destination
