@@ -3,7 +3,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import platform
 import shutil
+import sys
 import sqlite3
 import tempfile
 import uuid
@@ -13,12 +15,12 @@ from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from .drum_events import DrumEvent, DrumInstrument, DrumPerformance
@@ -117,12 +119,15 @@ class EventCreateRequest(BaseModel):
     time_seconds: float = Field(ge=0)
     instrument: DrumInstrument
     velocity: int = Field(default=96, ge=1, le=127)
+    articulation: Literal["accent","ghost","flam","roll","rimshot","cross_stick","choke","bell","half_open"] | None = None
 
 
 class EventUpdateRequest(BaseModel):
     time_seconds: float | None = Field(default=None, ge=0)
     instrument: DrumInstrument | None = None
     velocity: int | None = Field(default=None, ge=1, le=127)
+    articulation: Literal["accent","ghost","flam","roll","rimshot","cross_stick","choke","bell","half_open"] | None = None
+    clear_articulation: bool = False
 
 
 class EventBatchRequest(BaseModel):
@@ -151,6 +156,8 @@ class EventCommitChange(BaseModel):
     time_seconds: float | None = Field(default=None, ge=0)
     instrument: DrumInstrument | None = None
     velocity: int | None = Field(default=None, ge=1, le=127)
+    articulation: Literal["accent","ghost","flam","roll","rimshot","cross_stick","choke","bell","half_open"] | None = None
+    clear_articulation: bool = False
 
 
 class EventCommitRequest(BaseModel):
@@ -196,6 +203,11 @@ def initialize_storage() -> None:
             )
             """
         )
+        cols={r[1] for r in connection.execute("PRAGMA table_info(analysis_jobs)")}
+        if "stage" not in cols:
+            connection.execute("ALTER TABLE analysis_jobs ADD COLUMN stage TEXT NOT NULL DEFAULT 'queued'")
+        if "progress" not in cols:
+            connection.execute("ALTER TABLE analysis_jobs ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_analysis_jobs_project ON analysis_jobs(project_id, created_at)"
         )
@@ -389,6 +401,14 @@ async def create_project(audio: UploadFile = File(...)) -> dict[str, str | int]:
         await audio.close()
 
 
+def _set_job_progress(job_id: str, stage: str, progress: int) -> None:
+    with connect_db() as connection:
+        connection.execute(
+            "UPDATE analysis_jobs SET stage=?, progress=?, updated_at=? WHERE id=?",
+            (stage, max(0, min(100, progress)), utc_now(), job_id),
+        )
+
+
 def run_analysis_job(job_id: str) -> None:
     """Execute one job and persist the canonical performance or a failure."""
     with connect_db() as connection:
@@ -404,7 +424,7 @@ def run_analysis_job(job_id: str) -> None:
         if job is None:
             return
         connection.execute(
-            "UPDATE analysis_jobs SET status='running', updated_at=? WHERE id=?",
+            "UPDATE analysis_jobs SET status='running', stage='starting', progress=10, updated_at=? WHERE id=?",
             (utc_now(), job_id),
         )
         connection.execute(
@@ -417,13 +437,15 @@ def run_analysis_job(job_id: str) -> None:
         output_dir = ANALYSIS_DIR / job_id
         # Keep one in-process model inference active to avoid duplicate model
         # loads and unbounded CPU/RAM contention in the single-worker setup.
+        _set_job_progress(job_id, 'transcribing', 35)
         with ENGINE_LOCK:
             performance, midi_path = DrumScriptEngine().analyze(audio_path, output_dir)
+        _set_job_progress(job_id, 'saving', 90)
         with connect_db() as connection:
             connection.execute(
                 """
                 UPDATE analysis_jobs
-                SET status='completed', updated_at=?, error_message=NULL,
+                SET status='completed', stage='completed', progress=100, updated_at=?, error_message=NULL,
                     midi_filename=?, performance_json=?
                 WHERE id=?
                 """,
@@ -452,7 +474,7 @@ def run_analysis_job(job_id: str) -> None:
         message = f"{type(exc).__name__}: {str(exc)[:500]}"
         with connect_db() as connection:
             connection.execute(
-                "UPDATE analysis_jobs SET status='failed', updated_at=?, error_message=? WHERE id=?",
+                "UPDATE analysis_jobs SET status='failed', stage='failed', updated_at=?, error_message=? WHERE id=?",
                 (utc_now(), message, job_id),
             )
             connection.execute(
@@ -464,7 +486,7 @@ def run_analysis_job(job_id: str) -> None:
 @app.post("/api/projects/{project_id}/analyze", status_code=status.HTTP_202_ACCEPTED)
 def analyze_project(
     project_id: str, background_tasks: BackgroundTasks
-) -> dict[str, str]:
+) -> dict[str, Any]:
     with connect_db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         project = connection.execute(
@@ -489,15 +511,42 @@ def analyze_project(
         now = utc_now()
         connection.execute(
             """
-            INSERT INTO analysis_jobs (id, project_id, status, created_at, updated_at)
-            VALUES (?, ?, 'queued', ?, ?)
+            INSERT INTO analysis_jobs (id, project_id, status, created_at, updated_at, stage, progress)
+            VALUES (?, ?, 'queued', ?, ?, 'queued', 0)
             """,
             (job_id, project_id, now, now),
         )
         connection.execute("UPDATE projects SET status='queued' WHERE id=?", (project_id,))
 
     background_tasks.add_task(run_analysis_job, job_id)
-    return {"job_id": job_id, "project_id": project_id, "status": "queued"}
+    return {"job_id": job_id, "project_id": project_id, "status": "queued", "stage": "queued", "progress": 0}
+
+
+@app.get("/api/diagnostics/export")
+def export_diagnostics() -> PlainTextResponse:
+    """Desensitized diagnostic log: no filenames, paths, or audio content."""
+    lines = [
+        "DrumAI Studio diagnostic log",
+        f"generated_at={utc_now()}",
+        f"python={sys.version.split()[0]} platform={platform.system()} {platform.machine()}",
+    ]
+    h = health()
+    lines += [f"engine={h.transcription_engine}", f"pdf_engraving={h.pdf_engraving}"]
+    with connect_db() as connection:
+        for row in connection.execute(
+            "SELECT status, COUNT(*) c FROM projects GROUP BY status"):
+            lines.append(f"projects.{row['status']}={row['c']}")
+        for row in connection.execute(
+            "SELECT status, stage, progress, error_message, updated_at "
+            "FROM analysis_jobs ORDER BY created_at DESC LIMIT 20"):
+            err = (row["error_message"] or "")[:200]
+            lines.append(
+                f"job status={row['status']} stage={row['stage']} "
+                f"progress={row['progress']} updated={row['updated_at']} error={err}")
+    return PlainTextResponse(
+        "\n".join(lines) + "\n",
+        headers={"Content-Disposition": "attachment; filename=drumai-diagnostics.txt"},
+    )
 
 
 @app.get("/api/analysis-jobs/{job_id}")
@@ -505,7 +554,7 @@ def get_analysis_job(job_id: str) -> dict[str, Any]:
     with connect_db() as connection:
         row = connection.execute(
             """
-            SELECT id, project_id, status, created_at, updated_at, error_message
+            SELECT id, project_id, status, created_at, updated_at, error_message, stage, progress
             FROM analysis_jobs WHERE id=?
             """,
             (job_id,),
@@ -856,7 +905,7 @@ def commit_roll_events(project_id: str, payload: EventCommitRequest) -> dict[str
     if len(set(change_ids)) != len(change_ids):
         raise HTTPException(status_code=422, detail="Changed event ids must be unique.")
     if any(
-        change.time_seconds is None and change.instrument is None and change.velocity is None
+        change.time_seconds is None and change.instrument is None and change.velocity is None and change.articulation is None and not change.clear_articulation
         for change in payload.changed
     ):
         raise HTTPException(
@@ -908,6 +957,7 @@ def commit_roll_events(project_id: str, payload: EventCommitRequest) -> dict[str
                             if change.velocity is not None
                             else {}
                         ),
+                        **({"articulation": None} if change.clear_articulation else {"articulation": change.articulation} if change.articulation is not None else {}),
                         "source": "manual",
                         "manually_corrected": True,
                     }
@@ -918,7 +968,7 @@ def commit_roll_events(project_id: str, payload: EventCommitRequest) -> dict[str
                 DrumEvent(
                     time_seconds=new.time_seconds,
                     instrument=new.instrument,
-                    velocity=new.velocity,
+                    velocity=new.velocity, articulation=new.articulation,
                     source="manual",
                     manually_corrected=True,
                 )
@@ -944,9 +994,11 @@ def update_manual_event(
     project_id: str, event_id: str, payload: EventUpdateRequest
 ) -> dict[str, Any]:
     changes = payload.model_dump(exclude_unset=True)
+    if changes.pop("clear_articulation", False):
+        changes["articulation"] = None
     if not changes:
         raise HTTPException(status_code=422, detail="At least one event field must be provided.")
-    if any(value is None for value in changes.values()):
+    if any(value is None for k, value in changes.items() if k != "articulation"):
         raise HTTPException(status_code=422, detail="Event fields cannot be null.")
     with connect_db() as connection:
         connection.execute("BEGIN IMMEDIATE")

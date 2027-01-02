@@ -248,28 +248,28 @@ footer{font-size:11px;line-height:1.7;color:#687286;margin-top:24px}
 .drum-staff-panel{margin-top:22px;border:1px solid #22304d;border-radius:12px;background:#0f1626;padding:16px}
 .drum-staff-heading{display:flex;align-items:flex-end;justify-content:space-between;gap:12px}
 .drum-staff-heading h3{margin:4px 0 0;font-size:15px}
-.drum-staff-heading>span{color:#748096;font-size:11px;text-align:right;max-width:46%}
+.drum-staff-heading>span{color:#9fb0c7;font-size:12px;text-align:right;max-width:46%}
 .drum-staff-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px}
 .drum-staff-toolbar button{background:#1a2740;color:#dbe4f0;border:1px solid #2b3d61;border-radius:7px;padding:6px 10px;font-size:12px;cursor:pointer}
 .drum-staff-toolbar button:disabled{opacity:.4;cursor:not-allowed}
 .drum-staff-toolbar span{font-size:12px;color:#cbd5e1}
-.drum-staff-toolbar small{color:#748096;font-size:11px}
-.drum-staff-page{position:relative;margin-top:12px;border:1px solid #22304d;border-radius:8px;background:#0b1220;overflow:auto;touch-action:none}
-.drum-staff-page:focus-visible{outline:2px solid #c9f36b;outline-offset:-2px}
+.drum-staff-toolbar small{color:#9fb0c7;font-size:12px}
+.drum-staff-page{position:relative;margin-top:12px;border:1px solid #d8d0bd;border-radius:8px;background:#f8f5ec;box-shadow:inset 0 1px 0 #fffdf6;overflow:auto;touch-action:none}
+.drum-staff-page:focus-visible{outline:2px solid #65a30d;outline-offset:-2px}
 .drum-staff-svg svg{display:block}
-.drum-staff-selected{position:absolute;width:18px;height:20px;border:2px solid #fff;border-radius:4px;opacity:.85;pointer-events:none;z-index:3}
+.drum-staff-selected{position:absolute;width:18px;height:20px;border:2px solid #111827;border-radius:4px;box-shadow:0 0 0 1px #f8f5ec;opacity:.92;pointer-events:none;z-index:3}
 /* Follow-playback: the now-line sweeps the active bar (positioned straight
    in the DOM from the rAF loop, never through React state), and the trail
    inks hits the playhead has passed (magenta, distinct from selection). */
-.drum-staff-nowline{position:absolute;width:2px;background:#f472b6;box-shadow:0 0 6px rgba(244,114,182,.75);pointer-events:none;z-index:4}
-.drum-staff-trail{position:absolute;width:10px;height:10px;border-radius:50%;background:#f472b6;opacity:.9;pointer-events:none;z-index:2;transform:translate(-5px,-5px)}
+.drum-staff-nowline{position:absolute;width:2px;background:#db2777;box-shadow:0 0 5px rgba(219,39,119,.45);pointer-events:none;z-index:4}
+.drum-staff-trail{position:absolute;width:10px;height:10px;border-radius:50%;background:#db2777;opacity:.9;pointer-events:none;z-index:2;transform:translate(-5px,-5px)}
 .drum-staff-follow{display:flex;align-items:center;gap:8px}
 .drum-staff-follow label{display:flex;align-items:center;gap:6px;font-size:12px;color:#cbd5e1}
 .drum-staff-follow select{background:#1a2740;color:#e5edf7;border:1px solid #2b3d61;border-radius:6px;padding:5px;font-size:12px}
 .drum-staff-toolbar button.drum-staff-follow-on{background:#c9f36b;color:#141a0e;border-color:#c9f36b;font-weight:700}
 .drum-staff-ghost{position:absolute;z-index:4;pointer-events:none;transform:translate(-4px,-26px);background:#c9f36b;color:#141a0e;font:700 10px "DM Mono",monospace;padding:3px 6px;border-radius:5px;white-space:nowrap}
-.drum-staff-note{display:block;margin-top:10px;color:#748096;font-size:11px;line-height:1.6}
-.drum-staff-empty{color:#748096;font-size:12px;padding:18px 0}
+.drum-staff-note{display:block;margin-top:10px;color:#9fb0c7;font-size:12px;line-height:1.6}
+.drum-staff-empty{color:#9fb0c7;font-size:12px;padding:18px 0}
 @media(max-width:640px){.drum-staff-panel{padding:12px}.drum-staff-heading{align-items:flex-start;flex-direction:column}.drum-staff-heading>span{text-align:left;max-width:none}}
 
 /* --- Collapsible event table (fallback view) --- */
@@ -304,3 +304,15 @@ footer{font-size:11px;line-height:1.7;color:#687286;margin-top:24px}
 .suppressed-section-row td{background:#1b2230;color:#9fb0cc;font-size:12px}
 .suppressed-event-row{opacity:.6}
 .suppressed-event-row td{border-top:1px dashed #ffffff1f}
+.job-progress{position:relative;height:22px;background:#e2e8f0;border-radius:8px;overflow:hidden;margin:10px 0}
+.job-progress>div{height:100%;background:#0f766e;transition:width .4s}
+.job-progress span{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:12px;color:#0f172a}
+.diag-link{font-size:13px;margin-right:12px}
+.event-batch-controls.selbar-active{background:#0f172a;color:#fff;border-radius:12px;padding:10px 14px}
+.event-batch-controls.selbar-active button,.event-batch-controls.selbar-active select,.event-batch-controls.selbar-active input{background:#1e293b;color:#fff;border:1px solid #475569;border-radius:8px;padding:6px 10px}
+.event-batch-controls.selbar-active .delete-event{background:#7f1d1d;border-color:#991b1b}
+.diag-link{color:#a3e635}
+
+.drum-staff-meter{background:#134e4a;color:#5eead4;border-radius:999px;padding:4px 10px;font-weight:700}
+.drum-staff-articulation{position:absolute;z-index:3;pointer-events:none;color:#1c2430;font:700 13px sans-serif;text-shadow:0 1px 0 #f8f5ec}
+.drum-staff-toolbar [role=group]{display:flex;gap:4px;flex-wrap:wrap;align-items:center}

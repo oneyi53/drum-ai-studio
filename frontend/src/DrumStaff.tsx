@@ -20,16 +20,24 @@
  * events in the model and stay editable in the roll/table.
  */
 import React from "react";
-import { BarlineType, Beam, Formatter, GhostNote, Renderer, Stave, StaveNote, Voice } from "vexflow";
+import { BarlineType, Beam, Dot, Formatter, GhostNote, Renderer, Stave, StaveModifierPosition, StaveNote, TimeSignature, Tuplet, Voice } from "vexflow";
 
 import {
-  SLOTS_PER_BAR,
+  ARTICULATIONS,
+  beatGroupUnits,
   buildStaffBars,
+  buildVoiceSegments,
   findBarIndexAtTime,
+  findBoxOverlaps,
+  restKeyForVoice,
+  systemBarWidths,
+  type StaffBox,
   instrumentAtStep,
   pageIndexForBar,
   positionForInstrument,
   updateTrail,
+  type Articulation,
+  type SnapMode,
   type StaffBar,
   type TrailMode,
   type TrailState,
@@ -39,12 +47,7 @@ import { INSTRUMENT_COLORS } from "./WaveformPanel";
 import { fitZoom, wheelZoomFactor, zoomByFactor } from "./playback";
 import type { PlayheadSource } from "./playback";
 
-export type DrumEventLike = {
-  id: string;
-  time_seconds: number;
-  instrument: string;
-  velocity: number;
-};
+export type DrumEventLike = { id:string; time_seconds:number; instrument:string; velocity:number; articulation?:Articulation|null };
 
 // VexFlow 把 Bravura / Academico 以 base64 data: URL 嵌在包里，入口模块
 // 在 import 时就用 FontFace 加载（不依赖 CDN、不断网也能画）。首绘前等
@@ -94,8 +97,8 @@ type DrumStaffProps = {
 const BARS_PER_SYSTEM = 4;
 const SYSTEMS_PER_PAGE = 4;
 const BARS_PER_PAGE = BARS_PER_SYSTEM * SYSTEMS_PER_PAGE;
-const STAVE_HEIGHT = 110;
-const STAVE_TOP = 14;
+const STAVE_HEIGHT = 156;
+const STAVE_TOP = 26;
 const STAVE_X = 12;
 
 type RenderedHit = {
@@ -108,7 +111,7 @@ type RenderedHit = {
   y: number;
   barIndex: number;
   slotIndex: number;
-  time: number;
+  time: number; articulation?:Articulation|null;
 };
 
 type BarGeometry = {
@@ -116,7 +119,7 @@ type BarGeometry = {
   x0: number;
   x1: number;
   y: number;
-  sixteenthSeconds: number;
+  sixteenthSeconds: number; unitSeconds:number; totalUnits:number; numerator:number; denominator:number;
 };
 
 type StaffGeometry = {
@@ -170,6 +173,7 @@ export default function DrumStaff({
   const [followEnabled, setFollowEnabled] = React.useState(true);
   const [nowPosition, setNowPosition] = React.useState<"third" | "center">("third");
   const [trailMode, setTrailMode] = React.useState<TrailMode>("hold");
+  const [snapMode,setSnapMode]=React.useState<SnapMode>("16th");
   const [trail, setTrail] = React.useState<TrailState>({ ids: [], time: -1 });
   const trailRef = React.useRef<TrailState>({ ids: [], time: -1 });
   const geometryRef = React.useRef<StaffGeometry | null>(null);
@@ -213,8 +217,13 @@ export default function DrumStaff({
     pageBars.length > 0 ? pageBars[pageBars.length - 1].end - pageBars[0].start : 0;
   const fitWidth = Math.max(320, containerWidth - 4);
   /** Drawn page width: fit the container, or zoom px/s over the page span. */
-  const drawWidth =
-    zoom === null ? fitWidth : Math.max(fitWidth, zoom * pageSpanSeconds);
+  // Dense bars (16ths throughout) need ~16px per notehead or the
+  // x-heads touch; widen past the container and let it scroll.
+  const maxBarHits = pageBars.reduce((m, b) => Math.max(m,
+    events.filter((e) => e.time_seconds >= b.start && e.time_seconds < b.end).length), 0);
+  const densityWidth = STAVE_X * 2 + 64 + BARS_PER_SYSTEM * (Math.min(24, maxBarHits) * 16 + 36);
+  const drawWidth = Math.max(densityWidth,
+    zoom === null ? fitWidth : Math.max(fitWidth, zoom * pageSpanSeconds));
   const visibleSet = React.useMemo(() => new Set(visibleInstruments), [visibleInstruments]);
 
   React.useEffect(() => {
@@ -257,13 +266,19 @@ export default function DrumStaff({
     const laid = buildStaffBars([...visibleEvents, ...visibleGhosts], pageBars);
     host.innerHTML = "";
     const width = drawWidth;
-    const height = STAVE_TOP + Math.ceil(pageBars.length / BARS_PER_SYSTEM) * STAVE_HEIGHT + 8;
+    const rows = Math.ceil(pageBars.length / BARS_PER_SYSTEM);
+    // Paper fits the drawn systems: last row only needs room for the
+    // feet stems below the staff (~148px from the stave top), not a
+    // full extra row pitch — no blank half-panel under the music.
+    const height = STAVE_TOP + (rows - 1) * STAVE_HEIGHT + 148;
     const renderer = new Renderer(host, Renderer.Backends.SVG);
     renderer.resize(width, height);
     const context = renderer.getContext();
-    // VexFlow 默认黑字黑线，在深色背景上看不见：改成浅色再画。
-    context.setFillStyle("#dbe4f0");
-    context.setStrokeStyle("#9fb0cc");
+    // 谱面用纸面浅底 + 深色墨迹：符干、连梁、谱线同为深色，
+    // 不再出现深底上黑符干看不见、符头却发白的混杂对比。
+    const ink = "#1c2430";
+    context.setFillStyle(ink);
+    context.setStrokeStyle("#3f4a5a");
     const hits: RenderedHit[] = [];
     const barGeometry: BarGeometry[] = [];
     laid.forEach((barNotes, barIndex) => {
@@ -271,68 +286,60 @@ export default function DrumStaff({
       // 16ths beamed per beat (4 per group), rests merged.
       const col = barIndex % BARS_PER_SYSTEM;
       const row = Math.floor(barIndex / BARS_PER_SYSTEM);
-      const barWidth = (width - STAVE_X * 2) / BARS_PER_SYSTEM;
-      const x = STAVE_X + col * barWidth;
+      const widths = systemBarWidths(width - STAVE_X * 2, BARS_PER_SYSTEM);
+      const barWidth = widths[col];
+      const x = STAVE_X + widths.slice(0, col).reduce((a, b) => a + b, 0);
       const y = STAVE_TOP + row * STAVE_HEIGHT;
-      const stave = new Stave(x, y, barWidth, { spacingBetweenLinesPx: 8 });
+      const stave = new Stave(x, y, barWidth, { spacingBetweenLinesPx: 12 });
       if (col === 0) stave.setClef("percussion");
-      if (safePage === 0 && barIndex === 0) stave.setTimeSignature("4/4");
+      // Time signature only at the very start or where the meter
+      // changes — never repeated at a system/page start (the clef is).
+      // The previous bar may sit on the previous page, so look it up
+      // in the full bar list, not just this page's laid-out bars.
+      const globalIndex = safePage * BARS_PER_PAGE + barIndex;
+      const prevBar = globalIndex > 0 ? bars[globalIndex - 1] : null;
+      const prevMeter = prevBar ? `${prevBar.numerator ?? 4}/${prevBar.denominator ?? 4}` : null;
+      const meter = `${barNotes.numerator}/${barNotes.denominator}`;
+      if (prevMeter === null || meter !== prevMeter) {
+        const timeSig = new TimeSignature(meter);
+        stave.addModifier(timeSig, StaveModifierPosition.BEGIN);
+      }
       if (barIndex === pageBars.length - 1) stave.setEndBarType(BarlineType.END);
-      stave.setMeasure(barNotes.bar.number);
+      if (col === 0) stave.setMeasure(barNotes.bar.number);
+      stave.setStyle({ fillStyle: ink, strokeStyle: "#3f4a5a" });
       stave.setContext(context).draw();
-      const noteRefs: { note: StaveNote; slotIndex: number; hits: { eventId: string; instrument: string }[] }[] = [];
+      const noteRefs: { note: StaveNote; slotIndex: number; hits: { eventId: string; instrument: string; articulation?:Articulation|null }[] }[] = [];
       const isFoot = (inst: string) => inst === "kick" || inst === "pedal_hihat";
       const buildVoice = (foot: boolean) => {
-        const tickables: (StaveNote | GhostNote)[] = [];
-        const beamGroups: StaveNote[][] = [];
-        let run: StaveNote[] = [];
-        const flushRun = () => { if (run.length >= 2) beamGroups.push(run); run = []; };
-        let slot = 0;
-        while (slot < 16) {
-          const hits = barNotes.slots[slot].hits.filter((h) => isFoot(h.instrument) === foot);
-          if (hits.length === 0) {
-            flushRun();
-            // merge consecutive empty slots into one rest (aligned lengths)
-            let len = 1;
-            while (slot + len < 16 && barNotes.slots[slot + len].hits.every((h) => isFoot(h.instrument) !== foot)) len++;
-            let remaining = len;
-            let at = slot;
-            while (remaining > 0) {
-              const size = [16, 8, 4, 2, 1].find((n) => n <= remaining && at % n === 0) ?? 1;
-              const dur = { 16: "w", 8: "h", 4: "q", 2: "8", 1: "16" }[size as 1|2|4|8|16];
-              // Feet-voice rests are ghosted: full-size rest glyphs in
-              // both voices collide (PDF engraving shrinks them; VexFlow
-              // cannot), and kick placement stays readable from stems.
-              tickables.push(foot
-                ? new GhostNote(dur)
-                : new StaveNote({ keys: ["b/4"], duration: `${dur}r`, clef: "percussion", stemDirection: 1 }));
-              at += size; remaining -= size;
-            }
-            slot += len;
-            continue;
+        const tickables:(StaveNote|GhostNote)[]=[];const beamGroups:StaveNote[][]=[];const tuplets:Tuplet[]=[];
+        let run:StaveNote[]=[];let tripRun:StaveNote[]=[];
+        const flushRun=()=>{if(run.length>=2)beamGroups.push(run);run=[];};
+        const flushTrip=()=>{if(tripRun.length>=2)tuplets.push(new Tuplet(tripRun,{numNotes:3,notesOccupied:2,bracketed:true,ratioed:false}));tripRun=[];};
+        const group=beatGroupUnits(barNotes.numerator,barNotes.denominator);
+        for(const seg of buildVoiceSegments(barNotes,foot)){
+          if(seg.kind==="rest"){
+            flushRun();flushTrip();
+            const dur=seg.duration+"d".repeat(seg.dots);
+            const rest=new StaveNote({keys:[restKeyForVoice(foot)],duration:dur+"r",clef:"percussion",stemDirection:foot?-1:1});
+            if(rest instanceof StaveNote){rest.setStyle({fillStyle:ink,strokeStyle:ink});rest.setStemStyle({fillStyle:ink,strokeStyle:ink});}
+            if(seg.dots)Dot.buildAndAttach([rest],{all:true});
+            tickables.push(rest);continue;
           }
-          const ascending = [...hits].sort((a, b) => positionForInstrument(a.instrument).step - positionForInstrument(b.instrument).step);
-          const allCymbal = ascending.every((h) => positionForInstrument(h.instrument).noteType === "x");
-          const note = new StaveNote({
-            keys: ascending.map((h) => positionForInstrument(h.instrument).key),
-            duration: "16",
-            clef: "percussion",
-            stemDirection: foot ? -1 : 1,
-            ...(allCymbal ? { type: "x" as const } : {}),
-          });
-          ascending.forEach((h, ki) => {
-            if (ghostIds.has(h.eventId)) note.setKeyStyle(ki, { fillStyle: "#5b6b85", strokeStyle: "#5b6b85" });
-          });
-          noteRefs.push({ note, slotIndex: slot, hits: ascending.map((h) => ({ eventId: h.eventId, instrument: h.instrument })) });
+          const ascending=[...seg.hits].sort((a,b)=>positionForInstrument(a.instrument).step-positionForInstrument(b.instrument).step);
+          const dur=seg.duration+"d".repeat(seg.dots);
+          const note=new StaveNote({keys:ascending.map(h=>{const pos=positionForInstrument(h.instrument);return pos.noteType==="x"?pos.key+"/x":pos.key;}),duration:dur,clef:"percussion",stemDirection:foot?-1:1,});
+          if(seg.dots)Dot.buildAndAttach([note],{all:true});
+          note.setStemLength(44);note.setStyle({fillStyle:ink,strokeStyle:ink});note.setStemStyle({fillStyle:ink,strokeStyle:ink});
+          ascending.forEach((h,ki)=>{if(ghostIds.has(h.eventId))note.setKeyStyle(ki,{fillStyle:"#8a94a6",strokeStyle:"#8a94a6"});});
+          noteRefs.push({note,slotIndex:seg.startUnit,hits:ascending.map(h=>({eventId:h.eventId,instrument:h.instrument,articulation:h.articulation??null}))});
           tickables.push(note);
-          if (slot % 4 === 0) flushRun();
-          run.push(note);
-          if (slot % 4 === 3) flushRun();
-          slot++;
+          const beamable=seg.durationUnits<=6;
+          if(beamable){if(run.length&&seg.startUnit%group===0)flushRun();run.push(note);}else flushRun();
+          if(seg.tuplet){if(tripRun.length&&seg.startUnit%12===0)flushTrip();tripRun.push(note);}else flushTrip();
         }
-        flushRun();
-        const voice = new Voice({ numBeats: 4, beatValue: 4 }).setStrict(false).addTickables(tickables);
-        return { voice, beams: beamGroups.map((g) => new Beam(g)) };
+        flushRun();flushTrip();
+        const voice=new Voice({numBeats:barNotes.numerator,beatValue:barNotes.denominator}).setStrict(false).addTickables(tickables);
+        return{voice,beams:beamGroups.map(g=>{const b=new Beam(g);b.renderOptions.beamWidth=3.2;return b;}),tuplets};
       };
       const hands = buildVoice(false);
       const feet = buildVoice(true);
@@ -340,7 +347,8 @@ export default function DrumStaff({
       new Formatter().joinVoices([hands.voice, feet.voice]).format([hands.voice, feet.voice], Math.max(60, formatWidth));
       hands.voice.draw(context, stave);
       feet.voice.draw(context, stave);
-      [...hands.beams, ...feet.beams].forEach((b) => b.setContext(context).draw());
+      [...hands.beams, ...feet.beams].forEach((b) => { b.setStyle({ fillStyle: ink, strokeStyle: ink }); b.setContext(context).draw(); });
+      [...hands.tuplets,...feet.tuplets].forEach(t=>{t.setStyle({fillStyle:ink,strokeStyle:ink});t.setContext(context).draw();});
       for (const ref of noteRefs) {
         const ys = ref.note.getYs();
         ref.hits.forEach((hit, keyIndex) => {
@@ -353,16 +361,28 @@ export default function DrumStaff({
             y: ys[keyIndex] ?? y + 40,
             barIndex,
             slotIndex: ref.slotIndex,
+            articulation: hit.articulation ?? null,
             time: barNotes.slots[ref.slotIndex].time,
           });
         });
+      }
+      // Geometry guard: modifier zone, noteheads and rests must not
+      // intersect. Same-chord heads share x at different y (fine);
+      // stems/beams legitimately cross staff lines (not boxed).
+      if (import.meta.env?.DEV) {
+        const boxes: StaffBox[] = [{ x: stave.getX(), y, w: stave.getNoteStartX() - stave.getX(), h: 48, label: "clef/time" }];
+        for (const ref of noteRefs) ref.note.getYs().forEach((ny, ki) =>
+          boxes.push({ x: ref.note.getAbsoluteX(), y: ny - 5, w: 11, h: 10, label: ref.hits[ki]?.instrument ?? "note" }));
+        const bad = findBoxOverlaps(boxes).filter(([a, b]) => a.label === "clef/time" || b.label === "clef/time" ||
+          Math.abs(a.x - b.x) > 2);
+        if (bad.length) console.warn("[staff] overlap", barNotes.bar.number, bad.map(([a,b])=>`${a.label}/${b.label}`));
       }
       barGeometry.push({
         bar: barNotes.bar,
         x0: stave.getNoteStartX(),
         x1: stave.getX() + stave.getWidth(),
         y,
-        sixteenthSeconds: barNotes.sixteenthSeconds,
+        sixteenthSeconds: barNotes.sixteenthSeconds, unitSeconds:barNotes.unitSeconds,totalUnits:barNotes.totalUnits,numerator:barNotes.numerator,denominator:barNotes.denominator,
       });
     });
     // Calibrate px-per-step from two rendered notes at different steps;
@@ -613,16 +633,8 @@ export default function DrumStaff({
     if (!barGeo) return;
     const pxPerSecond = (barGeo.x1 - barGeo.x0) / (barGeo.bar.end - barGeo.bar.start);
     const rawTime = drag.startTime + dx / pxPerSecond;
-    const snapped =
-      barGeo.bar.start +
-      Math.max(
-        0,
-        Math.min(
-          SLOTS_PER_BAR - 1,
-          Math.round((rawTime - barGeo.bar.start) / barGeo.sixteenthSeconds),
-        ),
-      ) *
-        barGeo.sixteenthSeconds;
+    const stepUnits=snapMode==="triplet"?4:snapMode==="free"?1:3;
+    const snapped=barGeo.bar.start+Math.max(0,Math.min(barGeo.totalUnits-1,Math.round(((rawTime-barGeo.bar.start)/barGeo.unitSeconds)/stepUnits)*stepUnits))*barGeo.unitSeconds;
     const targetStep = drag.startStep + Math.round(-dy / geo.pxPerStep);
     const targetInstrument = instrumentAtStep(targetStep);
     drag.targetTime = snapped;
@@ -672,10 +684,29 @@ export default function DrumStaff({
     onSeek(time);
   };
 
+  const applyArticulation=(art:Articulation|null)=>{
+    if(!selectedEventIds.length)return;
+    onCommit({added:[],changed:selectedEventIds.map(id=>({eventId:id,changes:art?{articulation:art}:{clear_articulation:true}})),removed:[]});
+  };
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if ((event.key === "Delete" || event.key === "Backspace") && selectedEventIds.length > 0) {
+    if(!selectedEventIds.length)return;
+    const key=event.key.toLowerCase();
+    if(event.key==="Delete"||event.key==="Backspace"){event.preventDefault();onCommit({added:[],changed:[],removed:[...selectedEventIds]});return;}
+    const art=ARTICULATIONS.find(a=>a.key===key);
+    if(art&&!event.ctrlKey&&!event.metaKey){event.preventDefault();applyArticulation(art.id);return;}
+    if(event.key.startsWith("Arrow")){
       event.preventDefault();
-      onCommit({ added: [], changed: [], removed: [...selectedEventIds] });
+      const geo=geometry;const first=geo?.hits.find(h=>selectedEventIds.includes(h.eventId));
+      const barGeo=first?geo!.bars[first.barIndex]:null;
+      const stepSec=barGeo?(snapMode==="triplet"?4:3)*barGeo.unitSeconds:0.125;
+      const changed=selectedEventIds.map(id=>{
+        const ev=events.find(e=>e.id===id)!;
+        if(event.key==="ArrowLeft")return{eventId:id,changes:{time_seconds:Math.max(0,ev.time_seconds-stepSec)}};
+        if(event.key==="ArrowRight")return{eventId:id,changes:{time_seconds:ev.time_seconds+stepSec}};
+        const pos=positionForInstrument(ev.instrument).step+(event.key==="ArrowUp"?1:-1);
+        return{eventId:id,changes:{instrument:instrumentAtStep(pos)}};
+      });
+      onCommit({added:[],changed,removed:[]});
     }
   };
 
@@ -695,7 +726,7 @@ export default function DrumStaff({
           <h3>鼓谱 · 可直接改</h3>
         </div>
         <span>
-          {bars.length} 个小节 · 点符头选中，拖动移时间 / 改鼓件，Delete 删除
+          {bars.length} 个小节 · 点符头选中，拖动移时间/改鼓件，←→移格 ↑↓改类，G/A/F 技法，Delete 删除
         </span>
       </div>
       <div className="drum-staff-toolbar">
@@ -718,6 +749,12 @@ export default function DrumStaff({
         >
           下一页 →
         </button>
+        <span className="drum-staff-meter" title="当前页拍号">{pageBars.length?`${pageBars[0].numerator??4}/${pageBars[0].denominator??4}`:"4/4"}</span>
+        <span role="group" aria-label="吸附">{([["16th","16分"],["triplet","三连音"],["free","自由"]] as [SnapMode,string][]).map(([m,label])=>(
+          <button key={m} type="button" className={snapMode===m?"drum-staff-follow-on":""} aria-pressed={snapMode===m} onClick={()=>setSnapMode(m)}>{label}</button>))}</span>
+        <span role="group" aria-label="技法">{ARTICULATIONS.map(a=>(
+          <button key={a.id} type="button" disabled={!selectedEventIds.length} title={`${a.label} (${a.key.toUpperCase()})`} onClick={()=>applyArticulation(a.id)}>{a.mark} {a.label}</button>))}
+          <button type="button" disabled={!selectedEventIds.length} onClick={()=>applyArticulation(null)}>清除技法</button></span>
         <span className="drum-staff-follow" role="group" aria-label="跟随播放">
           <button
             type="button"
@@ -808,6 +845,9 @@ export default function DrumStaff({
               aria-hidden="true"
             />
           ))}
+          {(geometry?.hits??[]).filter(h=>h.articulation||h.instrument==='open_hihat').map(hit=>(
+            <span key={`art-${hit.eventId}`} className="drum-staff-articulation" style={{left:hit.x+1,top:hit.y-(hit.articulation?44:58)}} aria-hidden="true">
+              {hit.articulation?ARTICULATIONS.find(a=>a.id===hit.articulation)?.mark:'○'}</span>))}
           {ghost && (
             <span className="drum-staff-ghost" style={{ left: ghost.x - 3, top: ghost.y - 10 }}>
               {ghost.label}

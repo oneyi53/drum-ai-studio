@@ -164,11 +164,7 @@ export function nudgeRollNote(
 
 export type NotePatch = {
   eventId: string;
-  changes: {
-    time_seconds?: number;
-    instrument?: string;
-    velocity?: number;
-  };
+  changes: { time_seconds?:number; instrument?:string; velocity?:number; articulation?:string; clear_articulation?:boolean };
 };
 
 export type RollCommit = {

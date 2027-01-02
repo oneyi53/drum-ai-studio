@@ -16,6 +16,7 @@ type DrumEvent = {
   manually_corrected: boolean;
   /** Verifier margin score; present on suppressed events. */
   verifier_score?: number | null;
+  articulation?: "accent"|"ghost"|"flam"|"roll"|"rimshot"|"cross_stick"|"choke"|"bell"|"half_open"|null;
 };
 
 type Performance = {
@@ -142,6 +143,10 @@ function TempoToggle({ bpm, ratio, disabled, onChange }: {
   );
 }
 
+function stageLabel(stage?: string): string {
+  return ({ queued: "排队等待", starting: "启动引擎", transcribing: "分离鼓轨并识别鼓件", saving: "保存鼓谱", completed: "完成", failed: "失败" } as Record<string, string>)[stage ?? ""] ?? "处理中";
+}
+
 function App() {
   const [file, setFile] = React.useState<File | null>(null);
   const [message, setMessage] = React.useState("选择一首完整歌曲，上传后启动鼓谱分析。");
@@ -175,6 +180,9 @@ function App() {
   const [eventTableOpen, setEventTableOpen] = React.useState(false);
   const [selectedEventIds, setSelectedEventIds] = React.useState<string[]>([]);
   const [batchTimeOffset, setBatchTimeOffset] = React.useState("0.010");
+  const [batchInstrument, setBatchInstrument] = React.useState("crash");
+  const [jobProgress, setJobProgress] = React.useState<{ stage: string; progress: number } | null>(null);
+  const clipboardRef = React.useRef<{ dt: number; instrument: string; velocity: number }[]>([]);
   const [duplicateInterval, setDuplicateInterval] = React.useState("1.000");
   const [duplicateRepeatCount, setDuplicateRepeatCount] = React.useState("1");
   const [sourceBarNumber, setSourceBarNumber] = React.useState("1");
@@ -232,11 +240,10 @@ function App() {
     const starts = timelineBeats.filter((beat) => beat.isBar).map((beat) => beat.time);
     if (!starts.length || starts[0] > 0.000001) starts.unshift(0);
     const boundaries = [...starts, summary.durationSeconds];
-    return boundaries.slice(0, -1).map((start, index) => ({
-      number: index + 1,
-      start,
-      end: boundaries[index + 1],
-    }));
+    return boundaries.slice(0, -1).map((start, index) => {
+      const active=[...summary.tempoMap].reverse().find(c=>c.time_seconds<=start+0.000001);
+      return { number:index+1, start, end:boundaries[index+1], numerator:active?.numerator??4, denominator:active?.denominator??4 };
+    });
   }, [summary, timelineBeats]);
   const activeLoopEnd = loopEnd || audioDuration || summary?.durationSeconds || 0;
   const loopRangeValid = activeLoopEnd > loopStart;
@@ -407,11 +414,12 @@ function App() {
       for (let attempt = 0; attempt < 180 && !completed; attempt += 1) {
         await new Promise((resolve) => window.setTimeout(resolve, 1500));
         const response = await fetch(`${API_BASE}/api/analysis-jobs/${jobId}`);
-        const job = await response.json() as { status?: string; error_message?: string | null };
+        const job = await response.json() as { status?: string; error_message?: string | null; stage?: string; progress?: number };
         if (!response.ok) throw new Error("无法恢复分析任务状态。");
         if (job.status === "failed") throw new Error(job.error_message ?? "该项目的分析任务失败。");
         completed = job.status === "completed";
-        setMessage(completed ? "分析完成，正在恢复鼓谱…" : "已恢复后台分析任务，等待引擎完成…");
+        if (job.stage) setJobProgress({ stage: job.stage, progress: job.progress ?? 0 });
+        setMessage(completed ? "分析完成，正在恢复鼓谱…" : `分析中：${stageLabel(job.stage)} ${job.progress ?? 0}%`);
       }
       if (!completed) throw new Error("分析仍在后台运行；请稍后刷新项目列表并重试。");
       await refreshPerformance(projectId, jobId);
@@ -500,8 +508,7 @@ function App() {
         await new Promise((resolve) => window.setTimeout(resolve, 1500));
         const jobResponse = await fetch(`${API_BASE}/api/analysis-jobs/${jobId}`);
         const job = await jobResponse.json() as {
-          status?: string;
-          error_message?: string | null;
+          status?: string; error_message?: string | null; stage?: string; progress?: number;
         };
         if (!jobResponse.ok) throw new Error("无法读取分析任务状态");
         if (job.status === "failed") {
@@ -511,11 +518,8 @@ function App() {
           completed = true;
           break;
         }
-        setMessage(
-          job.status === "running"
-            ? "正在运行 DrumScript，生成标准鼓事件…"
-            : "分析任务已排队，等待引擎处理…",
-        );
+        if (job.stage) setJobProgress({ stage: job.stage, progress: job.progress ?? 0 });
+        setMessage(`分析中：${stageLabel(job.stage)} ${job.progress ?? 0}%`);
       }
       if (!completed) throw new Error("分析耗时较长，任务仍在后台运行；请稍后刷新项目结果。");
 
@@ -635,6 +639,31 @@ function App() {
     window.addEventListener("keydown", handleHitNavigation);
     return () => window.removeEventListener("keydown", handleHitNavigation);
   }, [summary, audioTime]);
+
+  React.useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable ||
+        target.closest("input, textarea, select, [contenteditable='true']"))) return;
+      const key = event.key.toLowerCase();
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && summary && !saving) {
+        if (key === "c" && selectedEventIds.length) { event.preventDefault(); copySelected(); }
+        else if (key === "v") { event.preventDefault(); void pasteClipboard(); }
+        else if (key === "a") { event.preventDefault(); setSelectedEventIds(summary.events.map((e) => e.id)); }
+        else if (key === "d" && selectedEventIds.length) { event.preventDefault(); void duplicateSelectedEvents(); }
+        return;
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (key === " " && !(target instanceof HTMLButtonElement)) {
+        event.preventDefault();
+        if (audioRef.current) { if (audioRef.current.paused) void audioRef.current.play(); else audioRef.current.pause(); }
+      } else if ((key === "delete" || key === "backspace") && summary && selectedEventIds.length && !saving) {
+        event.preventDefault(); void batchDeleteEvents();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
   async function editEvent(eventId: string, changes: Partial<Pick<DrumEvent, "time_seconds" | "instrument" | "velocity">>) {
     if (!summary) return;
@@ -1092,6 +1121,42 @@ function App() {
     finally { setSaving(false); }
   }
 
+  async function batchReclassify() {
+    if (!summary || !selectedEventIds.length) return;
+    setSaving(true);
+    try {
+      const response = await fetch(`${API_BASE}/api/projects/${summary.projectId}/events/batch`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event_ids: selectedEventIds, instrument: batchInstrument }),
+      });
+      const result = await response.json() as Record<string, unknown>;
+      if (!response.ok) throw new Error(responseError(result, "批量改类失败"));
+      await refreshPerformance(summary.projectId, summary.jobId);
+      setMessage(`已把 ${selectedEventIds.length} 个鼓点改成 ${batchInstrument}，一条历史记录，可撤销。`);
+    } catch (error) { setMessage(error instanceof Error ? error.message : "批量改类失败"); }
+    finally { setSaving(false); }
+  }
+
+  function copySelected() {
+    if (!summary || !selectedEventIds.length) return;
+    const sel = summary.events.filter((e) => selectedEventIds.includes(e.id));
+    const t0 = Math.min(...sel.map((e) => e.time_seconds));
+    clipboardRef.current = sel.map((e) => ({ dt: e.time_seconds - t0, instrument: e.instrument, velocity: e.velocity }));
+    void navigator.clipboard?.writeText(JSON.stringify(clipboardRef.current)).catch(() => undefined);
+    setMessage(`已复制 ${sel.length} 个鼓点，Ctrl+V 粘贴到播放头。`);
+  }
+
+  async function pasteClipboard() {
+    if (!summary || !clipboardRef.current.length) return;
+    const at = audioRef.current?.currentTime ?? audioTime;
+    const added = clipboardRef.current
+      .map((c) => ({ time_seconds: at + c.dt, instrument: c.instrument, velocity: c.velocity }))
+      .filter((e) => e.time_seconds <= summary.durationSeconds);
+    if (!added.length) { setMessage("粘贴位置超出歌曲长度。"); return; }
+    await handleRollCommit({ added, changed: [], removed: [] } as RollCommit);
+    setMessage(`已粘贴 ${added.length} 个鼓点到 ${at.toFixed(2)}s，可撤销。`);
+  }
+
   async function batchDeleteEvents() {
     if (!summary || !selectedEventIds.length) return;
     setSaving(true);
@@ -1181,7 +1246,8 @@ function App() {
           <strong>{file ? file.name : "选择音频文件"}</strong>
           <small>支持 WAV、MP3、FLAC、M4A、OGG、AAC · 当前上传上限 100 MB</small>
         </label>
-        <div className="actions"><span>{message}</span><button disabled={!file || busy} onClick={uploadAndAnalyze}>{busy ? "分析中…" : "上传并分析"}</button></div>
+        {jobProgress && busy && (<div className="job-progress" role="progressbar" aria-valuenow={jobProgress.progress} aria-valuemin={0} aria-valuemax={100}><div style={{ width: `${jobProgress.progress}%` }} /><span>{stageLabel(jobProgress.stage)} {jobProgress.progress}%</span></div>)}
+        <div className="actions"><span>{message}</span><a className="diag-link" href={`${API_BASE}/api/diagnostics/export`} download>导出诊断日志</a><button disabled={!file || busy} onClick={uploadAndAnalyze}>{busy ? "分析中…" : "上传并分析"}</button></div>
       </section>
       {summary && (
         <section className="result-panel">
@@ -1564,12 +1630,16 @@ function App() {
             </div></div>
             <small className="timeline-help">拖动空白区域可跨鼓件框选鼓点；拖动已选鼓点可整体移动选区。点击鼓点可跳转音频；标记亮度反映力度。</small>
           </div>
-          <div className="event-batch-controls">
+          <div className={`event-batch-controls ${selectedEventIds.length ? "selbar-active" : ""}`}>
             <label><input type="checkbox" checked={selectedEventIds.length === summary.events.length && summary.events.length > 0} onChange={(event) => setSelectedEventIds(event.target.checked ? summary.events.map((item) => item.id) : [])} /> 全选</label>
             <span>已选 {selectedEventIds.length} 个</span>
             <label>时间偏移（秒）<input type="number" step="0.001" value={batchTimeOffset} onChange={(event) => setBatchTimeOffset(event.target.value)} /></label>
             <button type="button" disabled={saving || selectedEventIds.length === 0 || !Number.isFinite(Number(batchTimeOffset)) || Number(batchTimeOffset) === 0} onClick={() => void batchEditEvents()}>批量移动</button>
-            <button type="button" className="delete-event" disabled={saving || selectedEventIds.length === 0} onClick={() => void batchDeleteEvents()}>批量删除</button>
+            <label>改成<select value={batchInstrument} onChange={(event) => setBatchInstrument(event.target.value)}>{INSTRUMENTS.map((name) => <option key={name} value={name}>{name}</option>)}</select></label>
+            <button type="button" disabled={saving || selectedEventIds.length === 0} onClick={() => void batchReclassify()}>批量改类</button>
+            <button type="button" disabled={selectedEventIds.length === 0} onClick={copySelected}>复制 (Ctrl+C)</button>
+            <button type="button" disabled={saving} onClick={() => void pasteClipboard()}>粘贴到播放头 (Ctrl+V)</button>
+            <button type="button" className="delete-event" disabled={saving || selectedEventIds.length === 0} onClick={() => void batchDeleteEvents()}>批量删除 (Del)</button>
             <label>重复间隔（秒）<input type="number" min="0.001" step="0.001" value={duplicateInterval} onChange={(event) => setDuplicateInterval(event.target.value)} /></label>
             <label>重复次数<input type="number" min="1" max="16" step="1" value={duplicateRepeatCount} onChange={(event) => setDuplicateRepeatCount(event.target.value)} /></label>
             <button type="button" disabled={saving || selectedEventIds.length === 0 || Number(duplicateInterval) <= 0 || !Number.isInteger(Number(duplicateRepeatCount)) || Number(duplicateRepeatCount) < 1 || Number(duplicateRepeatCount) > 16} onClick={() => void duplicateSelectedEvents()}>复制/重复所选</button>

@@ -21,40 +21,29 @@
  * slot layout it produces.
  */
 
+export type Articulation = "accent"|"ghost"|"flam"|"roll"|"rimshot"|"cross_stick"|"choke"|"bell"|"half_open";
+export const ARTICULATIONS: {id:Articulation;label:string;mark:string;key:string}[]=[
+ {id:"accent",label:"重音",mark:">",key:"a"},{id:"ghost",label:"鬼音",mark:"( )",key:"g"},
+ {id:"flam",label:"flam",mark:"𝄽",key:"f"},{id:"roll",label:"roll",mark:"///",key:"r"},
+ {id:"rimshot",label:"rimshot",mark:"⊘",key:"s"},{id:"cross_stick",label:"cross-stick",mark:"×",key:"x"},
+ {id:"choke",label:"choke",mark:"+",key:"c"},{id:"bell",label:"bell",mark:"◆",key:"b"},
+ {id:"half_open",label:"半开",mark:"ø",key:"h"}];
 export type DrumEventLike = {
-  id: string;
-  time_seconds: number;
-  instrument: string;
-  velocity: number;
+  id: string; time_seconds: number; instrument: string; velocity: number;
+  articulation?: Articulation | null;
 };
 
-export type StaffBar = {
-  number: number;
-  start: number;
-  end: number;
-};
+export type StaffBar = { number:number; start:number; end:number; numerator?:number; denominator?:number };
 
-export type StaffHit = {
-  eventId: string;
-  instrument: string;
-  velocity: number;
-  time: number;
-};
+export type StaffHit = { eventId:string; instrument:string; velocity:number; time:number; articulation?:Articulation|null };
 
-export type StaffSlot = {
-  /** 0-based 16th slot inside the bar. */
-  index: number;
-  /** Snapped slot time, in seconds. */
-  time: number;
-  hits: StaffHit[];
-};
+export type StaffSlot = { index:number; time:number; hits:StaffHit[] };
 
-export type StaffBarNotes = {
-  bar: StaffBar;
-  /** Seconds per 16th inside this bar (bar length / 16). */
-  sixteenthSeconds: number;
-  slots: StaffSlot[];
-};
+export type StaffBarNotes = { bar:StaffBar; sixteenthSeconds:number; unitSeconds:number; totalUnits:number; numerator:number; denominator:number; slots:StaffSlot[] };
+export const UNITS_PER_QUARTER=12;
+export function meterOf(bar:StaffBar){return{numerator:bar.numerator??4,denominator:bar.denominator??4}}
+export function totalUnitsForMeter(n:number,d:number){return Math.round(n*4/d*UNITS_PER_QUARTER)}
+export function beatGroupUnits(n:number,d:number){return d===8&&n>3&&n%3===0?18:Math.round(48/d)}
 
 /** One drum lane's place on the staff. `step` is diatonic steps above E4. */
 export type StaffPosition = {
@@ -68,16 +57,16 @@ export type StaffPosition = {
 };
 
 export const STAFF_POSITIONS: StaffPosition[] = [
-  { instrument: "crash", key: "b/5", step: 11, noteType: "x", label: "crash" },
-  { instrument: "open_hihat", key: "a/5", step: 10, noteType: "x", label: "open hihat" },
+  { instrument: "crash", key: "a/5", step: 10, noteType: "x", label: "crash" },
   { instrument: "closed_hihat", key: "g/5", step: 9, noteType: "x", label: "closed hihat" },
+  { instrument: "open_hihat", key: "g/5", step: 9, noteType: "x", label: "open hihat" },
   { instrument: "ride", key: "f/5", step: 8, noteType: "x", label: "ride" },
   { instrument: "high_tom", key: "e/5", step: 7, label: "high tom" },
   { instrument: "snare", key: "c/5", step: 5, label: "snare" },
   { instrument: "mid_tom", key: "b/4", step: 4, label: "mid tom" },
   // 低落地嗵按 MuseScore 金标准放 G4（GM 41），不是 Weinberg 的 A4；
   // 与 MusicXML 导出（display-step/octave）保持同一显示位置。
-  { instrument: "low_tom", key: "g/4", step: 2, label: "low tom" },
+  { instrument: "low_tom", key: "a/4", step: 3, label: "low tom" },
   { instrument: "kick", key: "f/4", step: 1, label: "kick" },
   { instrument: "pedal_hihat", key: "d/4", step: -1, noteType: "x", label: "pedal hihat" },
   { instrument: "other", key: "c/5", step: 5, label: "other" },
@@ -111,62 +100,86 @@ export function instrumentAtStep(step: number): string {
   return best.instrument;
 }
 
-/** 16th slots per bar (4/4). */
+/** Legacy constant: 16th slots in 4/4. Real bars use totalUnits. */
 export const SLOTS_PER_BAR = 16;
-
-/**
- * Lay events out on the bar grid: each bar gets 16 slots, each event
- * snaps to its nearest slot. Events on a bar boundary belong to the
- * bar that starts there; an event at the song end stays in the last
- * bar. Two hits of the same drum in one slot collapse to one note
- * (the earlier hit wins); different drums in one slot form a chord.
- */
-export function buildStaffBars(
-  events: DrumEventLike[],
-  bars: StaffBar[],
-): StaffBarNotes[] {
-  const sorted = [...events].sort((a, b) => a.time_seconds - b.time_seconds);
-  return bars.map((bar) => {
-    const sixteenthSeconds = (bar.end - bar.start) / SLOTS_PER_BAR;
-    const slots: StaffSlot[] = Array.from({ length: SLOTS_PER_BAR }, (_, index) => ({
-      index,
-      time: bar.start + index * sixteenthSeconds,
-      hits: [],
-    }));
-    for (const event of sorted) {
-      if (event.time_seconds < bar.start) continue;
-      if (event.time_seconds > bar.end) continue;
-      if (event.time_seconds === bar.end && bar !== bars[bars.length - 1]) continue;
-      const raw = (event.time_seconds - bar.start) / sixteenthSeconds;
-      const index = Math.max(0, Math.min(SLOTS_PER_BAR - 1, Math.round(raw)));
-      const slot = slots[index];
-      if (slot.hits.some((hit) => hit.instrument === event.instrument)) continue;
-      slot.hits.push({
-        eventId: event.id,
-        instrument: event.instrument,
-        velocity: event.velocity,
-        time: event.time_seconds,
-      });
+export function buildStaffBars(events: DrumEventLike[], bars: StaffBar[]): StaffBarNotes[] {
+  const sorted=[...events].sort((a,b)=>a.time_seconds-b.time_seconds);
+  return bars.map((bar)=>{
+    const {numerator,denominator}=meterOf(bar);
+    const totalUnits=totalUnitsForMeter(numerator,denominator);
+    const unitSeconds=(bar.end-bar.start)/totalUnits;
+    const sixteenthSeconds=unitSeconds*3;
+    const slots:StaffSlot[]=Array.from({length:totalUnits},(_,index)=>({index,time:bar.start+index*unitSeconds,hits:[]}));
+    for(const event of sorted){
+      if(event.time_seconds<bar.start||event.time_seconds>bar.end)continue;
+      if(event.time_seconds===bar.end&&bar!==bars[bars.length-1])continue;
+      const index=Math.max(0,Math.min(totalUnits-1,Math.round((event.time_seconds-bar.start)/unitSeconds)));
+      const slot=slots[index];
+      if(slot.hits.some(h=>h.instrument===event.instrument))continue;
+      slot.hits.push({eventId:event.id,instrument:event.instrument,velocity:event.velocity,time:event.time_seconds,articulation:event.articulation??null});
     }
-    for (const slot of slots) {
-      slot.hits.sort(
-        (a, b) => positionForInstrument(b.instrument).step - positionForInstrument(a.instrument).step,
-      );
-    }
-    return { bar, sixteenthSeconds, slots };
+    for(const slot of slots)slot.hits.sort((a,b)=>positionForInstrument(b.instrument).step-positionForInstrument(a.instrument).step);
+    return{bar,sixteenthSeconds,unitSeconds,totalUnits,numerator,denominator,slots};
   });
 }
-
+export type VoiceSegment={kind:"note"|"rest";startUnit:number;durationUnits:number;duration:string;dots:number;tuplet:boolean;hits:StaffHit[]};
+const SPELL:[number,string,number,boolean][]=[[48,"w",0,false],[36,"h",1,false],[24,"h",0,false],[18,"q",1,false],[12,"q",0,false],[9,"8",1,false],[6,"8",0,false],[4,"8",0,true],[3,"16",0,false],[2,"16",0,true],[1,"32",0,true]];
+export function spellDuration(units:number){const f=SPELL.find(([u])=>u===units)??SPELL[SPELL.length-1];return{duration:f[1],dots:f[2],tuplet:f[3]}}
+export function buildVoiceSegments(barNotes:StaffBarNotes,foot:boolean):VoiceSegment[]{
+  const isFoot=(i:string)=>i==="kick"||i==="pedal_hihat";
+  const positions=barNotes.slots.filter(s=>s.hits.some(h=>isFoot(h.instrument)===foot)).map(s=>s.index);
+  const segs:VoiceSegment[]=[];let cursor=0;
+  // Rest spelling follows real-chart rules: merge consecutive silence
+  // into the largest rest that starts on its own grid position
+  // (cursor % duration === 0), never cross the half-bar in 4/4 / 2/4 /
+  // compound meters (a full-bar rest excepted), and only use a dotted
+  // rest when it starts on a beat (or its undotted grid in compound
+  // time). The old greedy "any rest up to an eighth anywhere" spelled
+  // e.g. silence at unit 39 as eighth+16th instead of 16th+eighth,
+  // and unit 21-36 as eighth+dotted-eighth instead of 16th+half.
+  const halfBar=barNotes.totalUnits/2;
+  const guardHalf=(barNotes.denominator===4&&barNotes.numerator%2===0)||(barNotes.denominator===8&&barNotes.numerator%3===0&&barNotes.numerator>3);
+  const beat=beatGroupUnits(barNotes.numerator,barNotes.denominator);
+  const pushRest=(to:number)=>{while(cursor<to){const rem=to-cursor;
+    const onTripletGrid=cursor%3!==0;
+    const cand=SPELL.filter(([u,,dots,t])=>{
+      if(t||u>rem)return false;
+      if(onTripletGrid)return u<=6;
+      if(cursor%u!==0)return false;
+      if(guardHalf&&u<barNotes.totalUnits&&cursor<halfBar&&cursor+u>halfBar)return false;
+      if(dots>0&&cursor%beat!==0&&cursor%(u*2/3)!==0)return false;
+      return true;
+    }).sort((a,b)=>b[0]-a[0])[0]??[1,"32",0,true] as any;
+    segs.push({kind:"rest",startUnit:cursor,durationUnits:cand[0],duration:cand[1],dots:cand[2],tuplet:false,hits:[]});cursor+=cand[0];}};
+  for(let pi=0;pi<positions.length;pi++){
+    const pos=positions[pi];pushRest(pos);
+    const next=positions[pi+1]??barNotes.totalUnits;const inBeat=pos%12;const cap=(inBeat===4||inBeat===8)?4:12;const gap=Math.min(next-pos,cap);
+    // A hit whose silence runs past the next beat is spelled to end
+    // exactly on that beat (kick on the "a" of beat 3 = dotted eighth,
+    // then a quarter rest) instead of a quarter note spilling over the
+    // beat and leaving 16th+eighth rests behind it.
+    const toBeat=beat-(pos%beat);
+    const beatCand=next-pos>=toBeat?SPELL.find(([u,,,t])=>u===toBeat&&!t):undefined;
+    const cand=beatCand??SPELL.find(([u])=>u<=gap)??SPELL[SPELL.length-1];
+    const hits=barNotes.slots[pos].hits.filter(h=>isFoot(h.instrument)===foot);
+    segs.push({kind:"note",startUnit:pos,durationUnits:cand[0],duration:cand[1],dots:cand[2],tuplet:cand[3],hits});
+    cursor=pos+cand[0];
+  }
+  pushRest(barNotes.totalUnits);return segs;
+}
 /** Snapped time of a slot inside its bar. */
 export function slotTimeSeconds(barNotes: StaffBarNotes, slotIndex: number): number {
-  const clamped = Math.max(0, Math.min(SLOTS_PER_BAR - 1, Math.round(slotIndex)));
-  return barNotes.bar.start + clamped * barNotes.sixteenthSeconds;
+  const clamped=Math.max(0,Math.min(barNotes.totalUnits-1,Math.round(slotIndex)));
+  return barNotes.bar.start+clamped*barNotes.unitSeconds;
 }
 
 /** Snap an arbitrary time to the nearest 16th slot of its bar. */
-export function snapToSlot(time: number, barNotes: StaffBarNotes): number {
-  const raw = (time - barNotes.bar.start) / barNotes.sixteenthSeconds;
-  return slotTimeSeconds(barNotes, raw);
+export type SnapMode="16th"|"triplet"|"free";
+export function snapToSlot(time:number,barNotes:StaffBarNotes,mode:SnapMode="16th"):number{
+  if(mode==="free")return Math.max(barNotes.bar.start,Math.min(barNotes.bar.end,time));
+  const step=mode==="triplet"?4:3;
+  const raw=(time-barNotes.bar.start)/barNotes.unitSeconds;
+  return slotTimeSeconds(barNotes,Math.round(raw/step)*step);
 }
 
 /** Index of the bar containing `time` (boundaries belong to the bar that
@@ -240,4 +253,28 @@ export function updateTrail(
     .map((hit) => hit.eventId);
   if (fresh.length === 0) return { ids: prev.ids, time };
   return { ids: [...prev.ids, ...fresh], time };
+}
+
+/** First bar of a system carries clef (+ time signature): give it
+ * extra width so the first notehead never sits on the modifiers.
+ * Remaining bars share what's left equally. */
+export function systemBarWidths(totalWidth: number, cols: number, firstExtra = 64): number[] {
+  const base = (totalWidth - firstExtra) / cols;
+  return Array.from({ length: cols }, (_, i) => base + (i === 0 ? firstExtra : 0));
+}
+/** Rest glyph lane per voice, clear of that voice's noteheads:
+ * feet rests sit above the kick (f/4), hands rests above the snare. */
+export function restKeyForVoice(foot: boolean): string {
+  return foot ? "a/4" : "d/5";
+}
+export type StaffBox = { x: number; y: number; w: number; h: number; label: string };
+/** Pairs of boxes that intersect (touching edges don't count). */
+export function findBoxOverlaps(boxes: StaffBox[]): [StaffBox, StaffBox][] {
+  const out: [StaffBox, StaffBox][] = [];
+  for (let i = 0; i < boxes.length; i++)
+    for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i], b = boxes[j];
+      if (a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) out.push([a, b]);
+    }
+  return out;
 }

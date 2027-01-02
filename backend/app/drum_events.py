@@ -43,6 +43,7 @@ class DrumEvent(BaseModel):
     # Render-verifier ranking score for kick events (0..2); None when the
     # verifier did not score this event.
     verifier_score: float | None = None
+    articulation: Literal["accent","ghost","flam","roll","rimshot","cross_stick","choke","bell","half_open"] | None = None
 
     @field_validator("time_seconds")
     @classmethod

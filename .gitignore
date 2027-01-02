@@ -29,7 +29,9 @@ dist/
 *.wav
 *.flac
 
-
 # First-run downloaded ADTOF weights (route B; delta is tracked)
 backend/models/adtof_base_weights.pth
 backend/models/adtof_step400.pth
+
+# Cedar-teacher shadow weights (personal use, not for public repo)
+backend/models/cymbal_shadow_v1.npz
